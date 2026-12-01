@@ -1,5 +1,5 @@
 import path from "node:path";
-import { upstreamFetch, validateHttpOrigin } from "./fetch-utils.js";
+import { upstreamFetch, upstreamStatusError, validateHttpOrigin } from "./fetch-utils.js";
 import {
   publishAssetOutput,
   readText,
@@ -130,10 +130,14 @@ export function createTtsApiRunner({ env = process.env, fetchImpl = globalThis.f
       }, "TTS API /v1/audio/speech");
     let response = await speak();
     const warnings = [];
+    const firstResponse = response;
+    let firstMessage = null;
     if (!response.ok && reRegister && (response.status === 400 || response.status === 404)) {
       // A stored clone whose upstream encoding was evicted (or lost via an
       // upstream restart) — re-registering from the voice store and retrying
-      // once. Any failure here falls back to the original HTTP error below.
+      // once. The bounded reason is captured BEFORE the body is dropped so it
+      // survives as the diagnosis when the retry yields none.
+      firstMessage = await upstreamStatusError("TTS API", endpoint, response);
       await response.body?.cancel().catch(() => {});
       try {
         if (await reRegister(voice, signal)) {
@@ -141,12 +145,15 @@ export function createTtsApiRunner({ env = process.env, fetchImpl = globalThis.f
           response = await speak();
         }
       } catch {
-        /* keep the first response and surface its status */
+        /* keep the first response and surface it below */
       }
     }
     if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
-      throw new Error(`TTS API (${endpoint.origin}) returned HTTP ${response.status}`);
+      throw new Error(
+        response === firstResponse
+          ? firstMessage ?? await upstreamStatusError("TTS API", endpoint, response)
+          : await upstreamStatusError("TTS API", endpoint, response)
+      );
     }
     const audio = validateWav(
       await readBoundedResponse(response, config.maxAudioBytes),

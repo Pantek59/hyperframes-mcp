@@ -90,10 +90,10 @@ test("posts the OpenAI-compatible request and publishes only this job's WAV arti
   assert.deepEqual((await readdir(assetsDir)).sort(), ["script.job-test.wav", "script.txt"]);
 });
 
-test("does not leak remote error bodies or create output on service errors", async (t) => {
+test("carries a bounded upstream reason and creates no output on service errors", async (t) => {
   const service = await startService((_request, response) => {
     response.writeHead(503, { "content-type": "application/json" });
-    response.end(JSON.stringify({ detail: "private upstream diagnostic" }));
+    response.end(JSON.stringify({ detail: "upstream is draining" }));
   });
   t.after(service.close);
   const { workspace, assetsDir } = await makeInput(t);
@@ -101,7 +101,7 @@ test("does not leak remote error bodies or create output on service errors", asy
 
   await assert.rejects(
     () => runner(job(), { workspace, signal: new AbortController().signal }),
-    (error) => error.message.includes("HTTP 503") && !error.message.includes("private upstream diagnostic")
+    (error) => error.message.includes("HTTP 503") && error.message.includes("upstream is draining")
   );
   assert.deepEqual(await readdir(assetsDir), ["script.txt"]);
 });

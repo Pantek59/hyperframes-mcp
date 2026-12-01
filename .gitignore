@@ -4,3 +4,6 @@ package-lock.json
 .DS_Store
 .prod-token
 .env
+
+.idea/
+.junie/

@@ -143,10 +143,10 @@ test("re-registering the same name replaces the store entry with a warning", asy
   assert.equal(calls, 2);
 });
 
-test("a failed upstream registration leaves the store untouched", async (t) => {
+test("a failed upstream registration carries the upstream reason and leaves the store untouched", async (t) => {
   const service = await startService((_request, response) => {
     response.writeHead(422, { "content-type": "application/json" });
-    response.end(JSON.stringify({ detail: "private upstream diagnostic" }));
+    response.end(JSON.stringify({ detail: "upstream rejected the sample" }));
   });
   t.after(service.close);
   const { workspace, voicesDir } = await makeProject(t);
@@ -154,10 +154,57 @@ test("a failed upstream registration leaves the store untouched", async (t) => {
 
   await assert.rejects(
     () => runner(job({ filename: "narration/sample.mp3", name: "x", consent: "ok", refText: "t" }), { workspace, signal: new AbortController().signal }),
-    (error) => error.message.includes("HTTP 422") && !error.message.includes("private upstream diagnostic")
+    (error) => error.message.includes("HTTP 422") && error.message.includes("upstream rejected the sample")
   );
   assert.deepEqual(await listFromStore(voicesDir), []);
   await assert.rejects(() => readdir(path.join(voicesDir, "samples")), { code: "ENOENT" });
+});
+
+test("upstream 400 reasons are truncated to a bounded single-line excerpt", async (t) => {
+  const longReason = "x".repeat(4000);
+  const service = await startService((_request, response) => {
+    response.writeHead(400, { "content-type": "application/json" });
+    response.end(JSON.stringify({ detail: longReason }));
+  });
+  t.after(service.close);
+  const { workspace, voicesDir } = await makeProject(t);
+  const runner = createTtsUploadVoiceRunner({ env: ENV(service.baseUrl), voicesDir });
+
+  await assert.rejects(
+    () => runner(job({ filename: "narration/sample.mp3", name: "y", consent: "ok", refText: "t" }), { workspace, signal: new AbortController().signal }),
+    (error) =>
+      error.message.includes("HTTP 400") &&
+      error.message.length < 700 &&
+      error.message.endsWith("…")
+  );
+});
+
+test("proxy-style HTML error bodies are not surfaced, binary bodies neither", async (t) => {
+  let requests = 0;
+  const service = await startService((_request, response) => {
+    requests += 1;
+    if (requests === 1) {
+      response.writeHead(400, { "content-type": "text/html" });
+      response.end("<html><body>502 Gateway</body></html>");
+    } else {
+      response.writeHead(400, { "content-type": "application/octet-stream" });
+      response.end(Buffer.from([0, 1, 2, 3]));
+    }
+  });
+  t.after(service.close);
+  const { workspace, voicesDir } = await makeProject(t);
+  const runner = createTtsUploadVoiceRunner({ env: ENV(service.baseUrl), voicesDir });
+
+  // one assertion per media type (the base message carries no excerpt)
+  await assert.rejects(
+    () => runner(job({ filename: "narration/sample.mp3", name: "h", consent: "ok", refText: "t" }), { workspace, signal: new AbortController().signal }),
+    (error) => error.message.endsWith("returned HTTP 400") && !error.message.includes("Gateway")
+  );
+  // the sample persists in assets/, so a second run can resolve it again
+  await assert.rejects(
+    () => runner(job({ filename: "narration/sample.mp3", name: "h2", consent: "ok", refText: "t" }), { workspace, signal: new AbortController().signal }),
+    (error) => error.message.endsWith("returned HTTP 400")
+  );
 });
 
 test("sample validation happens before any upstream call", async (t) => {

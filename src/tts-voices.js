@@ -23,14 +23,15 @@
  * The store lives OUTSIDE HF_WORKSPACE: the token-free /files/ route is rooted
  * at the workspace, so voice samples are never publicly reachable.
  *
- * Safety mirrors tts-api.js: bounded reads, no leaking of remote error
- * bodies, single-decode path handling. Network failures are enriched with
+ * Safety mirrors tts-api.js: bounded reads, non-OK responses carry a bounded
+ * excerpt of the upstream reason (never credentials, HTML, or oversized
+ * bodies), single-decode path handling. Network failures are enriched with
  * the configured origin and the OS cause code (see fetch-utils.js).
  */
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { upstreamFetch, validateHttpOrigin } from "./fetch-utils.js";
+import { upstreamFetch, upstreamStatusError, validateHttpOrigin } from "./fetch-utils.js";
 import { getTtsApiConfig } from "./tts-api.js";
 import { resolveAssetInput } from "./asset-ops.js";
 
@@ -245,8 +246,7 @@ async function uploadUpstream({ config, fetchImpl, samplePath, sampleBytes }, { 
     redirect: "error",
   }, "TTS voices API");
   if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error(`TTS voices API (${endpoint.origin}) returned HTTP ${response.status}`);
+    throw new Error(await upstreamStatusError("TTS voices API", endpoint, response));
   }
   await ensureJson(response, DEFAULT_MAX_RESPONSE_BYTES);
 }
@@ -407,8 +407,7 @@ export async function listVoices({ env = process.env, voicesDir, fetchImpl = glo
     signal: AbortSignal.timeout(timeoutMs),
   }, "TTS voices API");
   if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error(`TTS voices API (${endpoint.origin}) returned HTTP ${response.status}`);
+    throw new Error(await upstreamStatusError("TTS voices API", endpoint, response));
   }
   const upstream = await ensureJson(response, DEFAULT_MAX_RESPONSE_BYTES);
   if (!upstream || typeof upstream !== "object" || Array.isArray(upstream)) {
@@ -484,8 +483,7 @@ export async function deleteVoice({ env = process.env, voicesDir, fetchImpl = gl
     redirect: "error",
   }, "TTS voices API");
   if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error(`TTS voices API (${endpoint.origin}) returned HTTP ${response.status}`);
+    throw new Error(await upstreamStatusError("TTS voices API", endpoint, response));
   }
   await ensureJson(response, DEFAULT_MAX_RESPONSE_BYTES).catch(() => ({}));
   await removeFromStore(voicesDir, clean);
