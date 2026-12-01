@@ -346,6 +346,10 @@ function buildServer() {
       const args = ["snapshot", dir];
       if (frames) args.push("--frames", frames);
       if (at) args.push("--at", at);
+      // Since upstream 0.10.4 the default snapshot location moved to a unique
+      // directory under <project>/.hyperframes/artifacts/snapshots — pass the
+      // historic <project>/snapshots/ explicitly (also what job listing scans).
+      args.push("-o", path.join(dir, "snapshots"));
       const job = queue.enqueue({
         kind: "snapshot",
         project: rel(dir),

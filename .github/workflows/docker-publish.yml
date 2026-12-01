@@ -2,8 +2,8 @@ name: Docker Build and Publish
 
 # Build and publish the image on every push to main (and manually, via
 # workflow_dispatch). The image bakes in the full HyperFrames checkout
-# (cloned from our fork at the pinned HF_REF), so a successful run means
-# the Dockerfile — and the fork dependency — are still buildable.
+# (cloned from the public upstream at the pinned HF_REF), so a successful run
+# means the Dockerfile — and the pinned upstream ref — are still buildable.
 
 on:
   push:

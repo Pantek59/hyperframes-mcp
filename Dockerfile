@@ -10,7 +10,7 @@ FROM node:22-bookworm-slim
 # time. HF_REPO/HF_REF are build args so deployments can vendor another
 # source; keep HF_REF pinned so toolchain changes never break builds silently.
 ARG HF_REPO=https://github.com/heygen-com/hyperframes.git
-ARG HF_REF=f98b8ead374c20e850995ba071c1da37cdbefe54
+ARG HF_REF=v0.10.4
 
 # ── System deps: ffmpeg + headless-Chrome libs + fonts + python ───────
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -41,14 +41,18 @@ ENV PATH="/opt/whisperx-venv/bin:$PATH" \
     WHISPERX_MODEL_CACHE_DIR=/data/whisperx-cache
 
 # ── chrome-headless-shell (deterministic capture) ────────────────
-RUN npx --yes @puppeteer/browsers install chrome-headless-shell@148.0.7778.167 \
+# Pinned to upstream's managed build (packages/engine chromeHostCeiling):
+# 158.0.8127.88 from v0.10.4. HYPERFRAMES_CHROME_PATH is no longer read by the
+# CLI — the override now is HYPERFRAMES_BROWSER_PATH (PRODUCER_HEADLESS_SHELL_PATH
+# still works as a legacy alias, kept set for any older-image code paths).
+RUN npx --yes @puppeteer/browsers install chrome-headless-shell@158.0.8127.88 \
       --path /opt/puppeteer \
     && CHS="$(find /opt/puppeteer/chrome-headless-shell -name chrome-headless-shell -type f | head -n1)" \
     && mkdir -p /opt/chrome \
     && ln -s "$CHS" /opt/chrome/chrome-headless-shell \
     && /opt/chrome/chrome-headless-shell --version
 
-ENV HYPERFRAMES_CHROME_PATH=/opt/chrome/chrome-headless-shell \
+ENV HYPERFRAMES_BROWSER_PATH=/opt/chrome/chrome-headless-shell \
     PRODUCER_HEADLESS_SHELL_PATH=/opt/chrome/chrome-headless-shell \
     PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true \
     CONTAINER=true
@@ -67,17 +71,22 @@ WORKDIR /app/hf
 RUN bun install --frozen-lockfile
 
 # ── Build the workspace packages: the CLI + everything it pulls in ─────
+# Order mirrors the root build script's dependency chain. `share` is new since
+# 0.9.x and `inspector` dist is required by the CLI's build:copy. The old
+# `packages/producer → generate-font-data.ts` step is gone — fonts are
+# produced by the CLI's `build:fonts` now.
 RUN bun run --cwd packages/parsers build \
     && bun run --cwd packages/lint build \
     && bun run --cwd packages/studio-server build \
+    && bun run --cwd packages/share build \
     && bun run --cwd packages/core build \
     && bun run --cwd packages/core build:hyperframes-runtime:modular \
     && bun run --cwd packages/sdk build \
     && bun run --cwd packages/sdk-playground build \
     && bun run --cwd packages/engine build \
-    && (cd packages/producer && bunx tsx scripts/generate-font-data.ts) \
     && bun run --cwd packages/producer build \
     && bun run --cwd packages/studio build \
+    && bun run --cwd packages/inspector build \
     && bun run --cwd packages/cli build
 
 # ── Sample projects seeded into the workspace on first boot ──────────────
@@ -100,9 +109,12 @@ RUN chmod +x /usr/local/bin/entrypoint && mkdir -p /data/jobs /data/projects
 RUN apt-get update && apt-get install -y --no-install-recommends libpython3.11 \
     && rm -rf /var/lib/apt/lists/*
 
+# `init` must not try to install AI coding skills (a git clone of the upstream
+# repo) inside this image — the MCP scaffolds projects itself.
 ENV HF_ROOT=/app/hf \
     HF_WORKSPACE=/data/projects \
     HF_JOBS_DIR=/data/jobs \
+    HYPERFRAMES_SKIP_SKILLS=1 \
     MCP_TRANSPORT=http \
     PORT=8080
 
