@@ -10,7 +10,7 @@ FROM node:22-bookworm-slim
 # time. HF_REPO/HF_REF are build args so deployments can vendor another
 # source; keep HF_REF pinned so toolchain changes never break builds silently.
 ARG HF_REPO=https://github.com/heygen-com/hyperframes.git
-ARG HF_REF=v0.10.4
+ARG HF_REF=v0.10.10
 
 # ── System deps: ffmpeg + headless-Chrome libs + fonts + python ───────
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -42,7 +42,8 @@ ENV PATH="/opt/whisperx-venv/bin:$PATH" \
 
 # ── chrome-headless-shell (deterministic capture) ────────────────
 # Pinned to upstream's managed build (packages/engine chromeHostCeiling):
-# 158.0.8127.88 from v0.10.4. HYPERFRAMES_CHROME_PATH is no longer read by the
+# 158.0.8127.88, unchanged from v0.10.4 through v0.10.10.
+# HYPERFRAMES_CHROME_PATH is no longer read by the
 # CLI — the override now is HYPERFRAMES_BROWSER_PATH (PRODUCER_HEADLESS_SHELL_PATH
 # still works as a legacy alias, kept set for any older-image code paths).
 RUN npx --yes @puppeteer/browsers install chrome-headless-shell@158.0.8127.88 \
