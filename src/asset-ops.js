@@ -6,37 +6,70 @@ function inside(root, target) {
   return target === root || target.startsWith(root + path.sep);
 }
 
-async function validateRoots(workspace, projectDir) {
+async function validateWorkspaceProject(workspace, projectDir) {
   const workspaceReal = await fs.realpath(workspace).catch(() => null);
   const projectReal = await fs.realpath(projectDir).catch(() => null);
   if (!workspaceReal || !projectReal || !inside(workspaceReal, projectReal)) {
     throw new Error("Project is missing or outside the workspace");
   }
-  const assetsReal = await fs.realpath(path.join(projectReal, "assets")).catch(() => null);
-  if (!assetsReal || !inside(projectReal, assetsReal)) throw new Error("Project assets directory is missing or unsafe");
-  return { workspaceReal, projectReal, assetsReal };
+  return { workspaceReal, projectReal };
 }
 
-function validateFilename(filename) {
+/**
+ * Realpath the source root directory (assets/ | snapshots/ | renders/) and
+ * keep it inside the project. The historical error string is preserved for
+ * assets/ because existing callers/tests depend on it.
+ */
+async function validateSourceRoot(projectReal, root) {
+  const rootReal = await fs.realpath(path.join(projectReal, root)).catch(() => null);
+  if (!rootReal || !inside(projectReal, rootReal)) {
+    throw new Error(
+      root === "assets"
+        ? "Project assets directory is missing or unsafe"
+        : `Project ${root} directory is missing or unsafe`
+    );
+  }
+  return rootReal;
+}
+
+function validateFilename(filename, root = "assets") {
   if (typeof filename !== "string" || !filename.trim() || filename.includes("\0") || filename.includes("\\") ||
       path.isAbsolute(filename) || path.win32.isAbsolute(filename)) {
-    throw new Error("Filename must be relative to assets/");
+    throw new Error(`Filename must be relative to ${root}/`);
   }
   if (filename.split("/").some((part) => part === ".." || part === "")) {
-    throw new Error("Filename must stay inside assets/");
+    throw new Error(`Filename must stay inside ${root}/`);
   }
+}
+
+/**
+ * Resolve a project-relative source file under one of the shared roots
+ * (assets/ | snapshots/ | renders/). Same traversal/realpath protections as
+ * the historical assets-only resolver; error strings mirror the assets ones
+ * so existing callers keep their behavior. Filenames may be given either in
+ * the legacy assets-relative form ("narration/voice.wav") or namespaced with
+ * their root ("snapshots/frame-2.png", "assets/logo.png") — an explicit root
+ * segment is stripped before resolving inside the root directory.
+ */
+export async function resolveProjectFileInput({ workspace, projectDir, filename, root = "assets" }) {
+  validateFilename(filename, root);
+  const first = filename.split("/")[0];
+  const relInRoot = first === root ? filename.slice(root.length + 1) : filename;
+  const base = await validateWorkspaceProject(workspace, projectDir);
+  const rootReal = await validateSourceRoot(base.projectReal, root);
+  const candidate = path.resolve(rootReal, relInRoot);
+  if (!inside(rootReal, candidate)) throw new Error(`Filename must stay inside ${root}/`);
+  const realPath = await fs.realpath(candidate).catch(() => null);
+  if (!realPath || !inside(rootReal, realPath)) {
+    throw new Error(`Asset is missing or outside ${root}/`);
+  }
+  const stat = await fs.stat(realPath);
+  if (!stat.isFile()) throw new Error("Asset must be a regular file");
+  return { ...base, [`${root}Real`]: rootReal, rootReal, path: realPath, stat };
 }
 
 export async function resolveAssetInput({ workspace, projectDir, filename }) {
-  validateFilename(filename);
-  const roots = await validateRoots(workspace, projectDir);
-  const candidate = path.resolve(roots.assetsReal, filename);
-  if (!inside(roots.assetsReal, candidate)) throw new Error("Filename must stay inside assets/");
-  const realPath = await fs.realpath(candidate).catch(() => null);
-  if (!realPath || !inside(roots.assetsReal, realPath)) throw new Error("Asset is missing or outside assets/");
-  const stat = await fs.stat(realPath);
-  if (!stat.isFile()) throw new Error("Asset must be a regular file");
-  return { ...roots, path: realPath, stat };
+  return resolveProjectFileInput({ workspace, projectDir, filename, root: "assets" });
 }
 
 export async function resolveAssetOutput({ workspace, projectDir, filename, jobId, extension }) {

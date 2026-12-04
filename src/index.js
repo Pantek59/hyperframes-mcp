@@ -26,6 +26,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { z } from "zod";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { JobQueue } from "./jobs.js";
@@ -34,6 +35,7 @@ import { withPublicUrls } from "./public-url.js";
 import { listAssets, addFileLinks, ASSETS_MAX_DEPTH, ASSETS_MAX_ENTRIES } from "./assets.js";
 import { handleFiles, parsePublicPrefixes } from "./files.js";
 import { isAuthorized, authEnabled } from "./auth.js";
+import { readFrame, ReadFrameError } from "./read-frame.js";
 import { createTtsApiRunner, getTtsApiConfig } from "./tts-api.js";
 import { createWhisperXRunner } from "./whisperx.js";
 import {
@@ -64,6 +66,11 @@ const WHISPERX_TIMEOUT_MS = parseInt(process.env.WHISPERX_TIMEOUT_MS || "1800000
 const WAIT_MAX_MS = parseInt(process.env.HF_WAIT_MAX_MS || "600000", 10);
 // Optional /files/ restriction to <project>/<prefix>/… (default off).
 const FILES_PUBLIC_PREFIXES = parsePublicPrefixes(process.env.HF_FILES_PUBLIC_PREFIX_ONLY);
+
+// Server version comes from package.json (previously hardcoded "0.1.0").
+const { version: SERVER_VERSION, name: SERVER_NAME } = createRequire(import.meta.url)(
+  "../package.json"
+);
 
 // Single shared job queue for the whole process: renders are CPU-bound, so we
 // enqueue and return a job_id instead of holding the HTTP request open.
@@ -182,7 +189,7 @@ function jobDetail(job) {
 
 // ── MCP server (one instance per session / per HTTP request) ─────────────────
 function buildServer() {
-  const server = new McpServer({ name: "hyperframes", version: "0.1.0" });
+  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
 
   server.registerTool(
     "list_projects",
@@ -365,6 +372,64 @@ function buildServer() {
   );
 
   server.registerTool(
+    "read_frame",
+    {
+      description:
+        'Read an image file produced by this server (under the project\'s snapshots/, renders/ or assets/ directory, e.g. "snapshots/frame-1-at-12.0s.png") and return it as an MCP image content block, downscaled for token-efficient visual inspection. Read-only. Use after snapshot_frames to let the model visually verify render output.',
+      inputSchema: {
+        project: z
+          .string()
+          .regex(/^[A-Za-z0-9._-]{1,64}$/)
+          .describe("Project name under the workspace"),
+        path: z
+          .string()
+          .min(3)
+          .max(512)
+          .describe(
+            "Project-relative image path, e.g. 'snapshots/frame-2-at-76.58s.png' or 'renders/intro.png'. Directories snapshots/, renders/, assets/ only."
+          ),
+        max_width: z
+          .number()
+          .int()
+          .min(128)
+          .max(1920)
+          .optional()
+          .describe("Downscale target width in pixels; aspect ratio preserved. Def 1024."),
+        quality: z
+          .number()
+          .int()
+          .min(40)
+          .max(95)
+          .optional()
+          .describe("JPEG quality for the re-encoded output. Def 80."),
+      },
+    },
+    async ({ project, path: relPath, max_width, quality }) => {
+      try {
+        const result = await readFrame({
+          workspace: WORKSPACE,
+          project,
+          relPath,
+          maxWidth: max_width,
+          quality,
+        });
+        console.error(`read_frame project=${project} path=${relPath} ok`);
+        return result;
+      } catch (e) {
+        // ReadFrameError messages are domain-safe (project-relative, no
+        // stack). Anything else is collapsed to a safe label: fs errors carry
+        // absolute paths in their message, so only the OS code is echoed.
+        const message =
+          e instanceof ReadFrameError
+            ? e.message
+            : `read_frame: image decode failed: ${e?.code ?? e?.message ?? e}`;
+        console.error(`read_frame project=${project} path=${relPath} error: ${message}`);
+        return fail(message);
+      }
+    }
+  );
+
+  server.registerTool(
     "tts_generate",
     {
       description:
@@ -511,13 +576,16 @@ function buildServer() {
     "share_asset",
     {
       description:
-        "Publica un archivo de assets/ en la carpeta renders/ del proyecto con un nombre no adivinable y " +
+        "Publica un archivo del proyecto en la carpeta renders/ del proyecto con un nombre no adivinable y " +
         "devuelve una URL pública de descarga (token-free, cuando PUBLIC_BASE_URL está configurado). " +
-        "úsala cuando el usuario necesita un enlace descargable de un asset (sin auth): el archivo copiado " +
-        "queda protegido solo por el tramo aleatorio de su nombre.",
+        "Acepta fuentes de assets/, snapshots/ o renders/ del proyecto (p. ej. snapshots/frame-2-at-76.58s.png); " +
+        "el archivo copiado queda protegido solo por el tramo aleatorio de su nombre. " +
+        "úsala cuando el usuario necesita un enlace descargable de un asset (sin auth).",
       inputSchema: {
         project: z.string().describe("Nombre del proyecto"),
-        filename: z.string().describe("Archivo relativo a assets/, p. ej. narration/voice.wav"),
+        filename: z
+          .string()
+          .describe("Archivo relativo al proyecto: assets/ (def), snapshots/ o renders/, p. ej. narration/voice.wav o snapshots/frame-2.png"),
         name: z
           .string()
           .optional()
@@ -538,6 +606,7 @@ function buildServer() {
             {
               project: rel(dir),
               file: shared.path,
+              size: shared.size,
               url: shared.url,
               note: shared.url
                 ? "URL pública; pásala al usuario como enlace markdown."
@@ -931,6 +1000,7 @@ async function startHttp() {
               "lint_project",
               "render_video",
               "snapshot_frames",
+              "read_frame",
               "tts_generate",
               "tts_upload_voice",
               "list_voices",

@@ -1,20 +1,30 @@
 /**
- * share.js — publish an existing asset to the project's renders/ folder with
- * an unguessable name so it can be served by the public files host.
+ * share.js — publish an existing project file (asset, snapshot or render) to
+ * the project's renders/ folder with an unguessable name so it can be served
+ * by the public files host.
  *
- * The public /files/ route is token-free for renders/ only (the reverse proxy
- * injects the bearer token and path obscurity is the protection) — assets/
- * stay authenticated. share_asset is the agent-facing bridge: it copies an
- * asset into renders/<32 hex>-<readable-name><ext> and, when PUBLIC_BASE_URL
- * is set, returns the full public download URL — the same shape job results
- * use (see public-url.js).
+ * The public /files/ route is token-free for the public files host's router
+ * (renders/ per default deployment; the proxy injects the bearer token and
+ * path obscurity is the protection). share_asset is the agent-facing bridge:
+ * it resolves <project>/assets/… (default), <project>/snapshots/… or
+ * <project>/renders/… sources, copies them into renders/<32 hex>-<readable
+ * name><ext> and, when PUBLIC_BASE_URL is set, returns the full public
+ * download URL — the same shape job results use (see public-url.js).
  */
 import { randomBytes, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { resolveAssetInput, publishNoReplace, cleanupPublishedFile } from "./asset-ops.js";
+import { resolveProjectFileInput, publishNoReplace, cleanupPublishedFile } from "./asset-ops.js";
 import { sanitizeBaseName } from "./render-output.js";
 import { publicBaseUrl } from "./public-url.js";
+
+/** Shareable source roots: explicit first segments win; anything else is assets/. */
+export const SHAREABLE_ROOTS = ["assets", "snapshots", "renders"];
+
+export function sourceRootForFilename(filename) {
+  const first = typeof filename === "string" ? filename.split("/")[0] : "";
+  return SHAREABLE_ROOTS.includes(first) ? first : "assets";
+}
 
 function percentEncodePath(p) {
   return p.split(path.sep).map(encodeURIComponent).join("/");
@@ -27,7 +37,8 @@ export async function shareAssetToRenders({
   name,
   publicBaseUrl: explicitBase,
 } = {}) {
-  const input = await resolveAssetInput({ workspace, projectDir, filename });
+  const root = sourceRootForFilename(filename);
+  const input = await resolveProjectFileInput({ workspace, projectDir, filename, root });
 
   let rendersReal = await fs
     .realpath(path.join(input.projectReal, "renders"))

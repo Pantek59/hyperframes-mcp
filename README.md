@@ -15,6 +15,7 @@ surface of the Studio.
 | `lint_project` | Runs the HyperFrames linter (a11y/layout/motion) |
 | `render_video` | Renders a project/composition → mp4/webm/mov/gif/png-sequence |
 | `snapshot_frames` | Captures PNG frames for visual QA |
+| `read_frame` | Reads one snapshot/render/asset image and returns it as an image content block (downscaled JPEG) so multimodal models can visually inspect output in-context |
 | `tts_generate` | Reads a UTF-8 text file from `assets/` and generates a WAV asset via the configured OpenAI-compatible TTS-API (`voice` per call optional; evicted clones re-register automatically) |
 | `tts_upload_voice` | Voice cloning: registers a reference audio sample (from any project's `assets/`, or a file dropped directly into the global voice store root/`inbox/`) as a reusable `voice` — **one registry for both TTS backends**; consent required, `ref_text` (exact transcript) **required**. Samples + metadata live **globally** in `HF_VOICES_DIR` — never inside a project |
 | `list_voices` | Lists available voices (default + clones with upstream-availability and `fishReady` flags, plus unregistered `inbox/` drops waiting for registration) |
@@ -22,7 +23,7 @@ surface of the Studio.
 | `fish_audio_tts` | Enqueues TTS: text asset → FLAC (Fish Audio S2 voice cloning on ComfyUI). Reference voice via a registered `voice` (global store) or a raw `reference_filename` + `reference_text` pair |
 | `HiggsAudio_TTS` | Reports whether the Higgs/TTS-API backend (behind `tts_generate` and voice registration) is reachable: GET `/v1/audio/voices` (5 s), `base_url`, latency, configured model/voice, local queue |
 | `comfyui_status` | Reports whether the ComfyUI TTS backend is running and reachable (version, GPU, queue load) |
-| `share_asset` | Copies an asset into `renders/` with an unguessable name and returns the token-free public download URL |
+| `share_asset` | Copies a project file (`assets/`, `snapshots/` or `renders/` source) into `renders/` with an unguessable name and returns the token-free public download URL + byte size |
 | `whisperx_transcribe` | Transcribes an audio file from `assets/` with local CPU WhisperX into a timed JSON transcript |
 | `create_project` | Scaffolds a new project from an example |
 | `write_project_file` | Writes/creates a file inside a project (HTML, CSS, SVG, JSON, base64 binaries) |
@@ -49,7 +50,7 @@ status survives restarts; background job concurrency is capped by `HF_JOB_CONCUR
 - **`list_voices`:** Lists the available voices (`default` + registered clones with `availableUpstream` and `fishReady` flags) — use it to pick the `voice` for `tts_generate` and `fish_audio_tts`. When the upstream is unreachable it fails with a diagnosable message that carries the configured origin and the OS cause code (e.g. `TTS voices API (http://10.10.10.68:8000) request failed: fetch failed (ECONNREFUSED)`).
 - **`HiggsAudio_TTS`:** Probes the Higgs/TTS-API backend from inside the server (`GET /v1/audio/voices`, 5 s timeout) and reports `reachable` / `base_url` / `latency_ms` / configured `model` + `voice` / local queue. Counterpart of `comfyui_status` for the primary backend — never itself an error, on outage it returns `reachable: false` with the cause code (e.g. `ECONNREFUSED`).
 - **Backend independence:** `tts_generate` and new voice registrations (`tts_upload_voice`) need the Higgs/TTS-API; `fish_audio_tts` needs ComfyUI. If one backend is down (check `HiggsAudio_TTS` / `comfyui_status`), the other stays usable — already-stored clones keep working for `fish_audio_tts`, while `tts_upload_voice` (upstream registration happens first) is unavailable until Higgs is back.
-- **`share_asset`:** Copies a file from `assets/` into the project's `renders/` folder under an unguessable random name and returns the token-free public download URL (when `PUBLIC_BASE_URL` is set). Use this whenever a user needs to *click* a link to a file — browsers cannot send `Authorization` headers, and only `renders/**` is served publicly.
+- **`share_asset`:** Copies a project file from `assets/`, `snapshots/` or `renders/` into the project's `renders/` folder under an unguessable random name and returns the token-free public download URL plus its byte size (when `PUBLIC_BASE_URL` is set). Use this whenever a user needs to *click* a link to a file — browsers cannot send `Authorization` headers, and only `renders/**` is served publicly.
 - **`whisperx_transcribe`:** Runs WhisperX locally on CPU against an audio file under `<project>/assets/...`. Saves a timed JSON transcript with word- and segment-level timestamps next to the original asset. Models are downloaded on first use and cached persistently (`WHISPERX_MODEL_CACHE_DIR`).
 
 ### Second TTS provider (Fish Audio on ComfyUI)
@@ -83,14 +84,55 @@ Set `HF_RANDOMIZE_OUTPUT=false` to restore the legacy behaviour (raw `-o`,
 default CLI naming) for local use only. `png-sequence` writes frames as a
 directory `renders/<token>-<name>/`; job results list the individual frames.
 
+### Visual QC in-context: `read_frame`
+
+`snapshot_frames` and `render_video` only hand back *paths* — a multimodal
+model client could not see the result without a human pasting a screenshot.
+`read_frame` closes that loop:
+
+```text
+snapshot_frames(project, frames=5)          → job → files[].path (5 frames)
+read_frame(project, files[2].path)          → one image block → the model visually QCs the frame
+read_frame(project, files[4].path, max_width=1280)
+```
+
+- Accepts images under the project's `snapshots/`, `renders/` or `assets/`
+  (PNG / JPG / JPEG / WebP; type verified by magic bytes, ≤ 32 MB source).
+- Returns exactly one content block: a re-encoded **JPEG** (alpha flattened
+  onto white, EXIF stripped) at `max_width` (default 1024, 128–1920) with
+  `quality` (default 80, 40–95); small JPEGs pass through byte-identical.
+  Typical 1920×1080 frame → ~80–150 KB, keeping the context lean.
+- `structuredContent` carries the facts (`file`, `project`, source/encoded
+  dimensions and byte sizes, `cacheHit`); clients that drop it still get the
+  image block.
+- Read-only, cache-backed: encodes live once in
+  `<project>/.hyperframes/read-frame-cache/` (sha1 of file+dimensions+mtime,
+  LRU-pruned to 200 MB server-wide; `READ_FRAME_CACHE=false` disables it).
+- Domain errors come back as `isError` text (`read_frame: unknown project
+  "…"`, `… path not allowed (snapshots/, renders/, assets/ only)`, `… file
+  not found: …`, `… unsupported image type: …`, `… file too large …`)
+  — project-relative paths only, never absolute disk paths or stack traces.
+
 ### Public URLs in job results
 
 When `PUBLIC_BASE_URL` is set (e.g. `https://files.example.net`, no trailing
 slash), every `files[]` entry under a project's `renders/` gets a `url` field —
 the full public download link, percent-encoded. Feed that `url` to the user as
-a markdown link; don't build URLs by hand. Snapshots, sources and assets never
-get a `url` (they are not exposed by the public route). Without the env var,
+a markdown link; don't build URLs by hand. Unless `SNAPSHOT_PUBLIC_URLS` is
+disabled (set it to `false/0/no/off`), snapshot `files[]` entries get the same
+token-free `url` (including contact sheets). Sources and assets never get a
+`url` (they are not exposed by the public route). Without `PUBLIC_BASE_URL`,
 `files[]` entries stay as plain `/files/<workspace-relative-path>` strings.
+
+> **Privacy note (snapshots).** Snapshot URLs point at timestamped, therefore
+> *guessable* filenames — the unguessable-path protection that renders rely on
+> does not apply. Anyone holding a URL reads the file, and sharing one makes
+> exactly that file public. This matches the existing trust model of
+> `share_asset`; treat snapshot URLs like secret links and keep
+> `SNAPSHOT_PUBLIC_URLS=false` if your deployment must keep snapshots
+> internal. Snapshot URLs are only reachable once the reverse proxy serves
+> `<project>/snapshots/**` alongside renders (see the Traefik recipe) — before
+> that they 404 at the proxy, so opt in deliberately.
 
 ## Transports
 
@@ -165,6 +207,16 @@ The intended reverse-proxy setup exposes **only** the renders (e.g. at
 and fails closed (404) for everything else — `/mcp`, `/jobs`, `/health`,
 snapshots, assets, and project sources stay internal.
 
+**Opt-in — serving snapshots too:** if you want the token-free snapshot URLs
+from job results to resolve, widen the router regex to accept both roots:
+
+`/files/[^/]+/(?:renders|snapshots)/.+`
+
+Caddy: `path_regexp renders_snaps ^/files/[^/]+/(?:renders|snapshots)/.+$`;
+nginx-proxy: `location ~ ^/files/[^/]+/(?:renders|snapshots)/.+$`. Do this
+only deliberately — see the privacy note under *Public URLs in job results*
+(snapshot names are guessable).
+
 **How it works:**
 1. **Public host answers only renders:** The reverse proxy strictly routes
    `https://files.<domain>/files/{project}/renders/{file}`. All other paths fail
@@ -181,10 +233,14 @@ snapshots, assets, and project sources stay internal.
 
 Related environment variables:
 - `PUBLIC_BASE_URL` — set to your public files host (e.g. `https://files.<domain>`).
-  When set, `render_video` / `get_job` return `files[].url` download links.
+  When set, `render_video` / `get_job` return `files[].url` download links
+  (snapshots too, unless `SNAPSHOT_PUBLIC_URLS` is disabled).
+- `SNAPSHOT_PUBLIC_URLS` — kill switch for the snapshot `url` fields (default
+  on). Set to `false` to keep snapshots internal.
 - `HF_FILES_PUBLIC_PREFIX_ONLY` — optional server-side defense in depth: restrict
-  `/files/` to `<project>/renders/**`. Default is off (leave off when the reverse
-  proxy carries the restriction; enable if serving via multiple proxies).
+  `/files/` to `<project>/<prefix>/…` (`renders`, CSV list, or `true` = `renders`).
+  If you serve snapshots publicly through this mechanism, include `snapshots`
+  in the list.
 
 ---
 
@@ -374,6 +430,8 @@ curl -sI "https://files.<domain>/health"
 | `FISH_AUDIO_LANGUAGE` | `de` | Default language for `fish_audio_tts` (per-call `language` wins) |
 | `FISH_AUDIO_MODEL_PATH` / `FISH_AUDIO_WORKFLOW_JSON` | _(empty)_ | Optional: override the Fish node's `model_path` widget / replace the built-in workflow (API-format JSON with a Fish TTS + LoadAudio node) |
 | `PUBLIC_BASE_URL` | _(empty)_ | Public files host (no trailing slash); when set, `render` jobs return `files[].url` download links |
+| `SNAPSHOT_PUBLIC_URLS` | `true` | When `false`/`0`/`no`/`off`, snapshot `files[]` entries never get a `url` (even with `PUBLIC_BASE_URL` set). Snapshot URLs are guessable (timestamped names) and require the proxy to serve `snapshots/**` — see the privacy note above |
+| `READ_FRAME_CACHE` | `true` | On-disk encode cache for `read_frame` under `<project>/.hyperframes/read-frame-cache/` (LRU-pruned to 200 MB server-wide); `false` disables it |
 | `HF_FILES_PUBLIC_PREFIX_ONLY` | _(off)_ | Optional: restrict `/files/` to `<project>/<prefix>/…` (`renders`, CSV list, or `true` = `renders`) |
 | `TTS_API_BASE_URL` | _(empty)_ | Base URL of OpenAI-compatible TTS endpoint (appends `/v1/audio/speech`); probe with `HiggsAudio_TTS` |
 | `TTS_API_MODEL` | _(empty)_ | TTS model identifier |
@@ -398,9 +456,11 @@ npm test             # node --test suite (no CLI/toolchain needed)
 docker build -t hyperframes-mcp:latest .
 ```
 
-Tests cover the render-output randomiser, public URL construction, the
-`list_assets` walker, TTS-API integration, WhisperX execution, and the
-`/files/` route (traversal, ranges, content types, prefix restriction).
+Tests cover the render-output randomiser, public URL construction (renders
+plus the opt-in snapshot URLs), the `list_assets` walker, TTS-API integration,
+WhisperX execution, the `read_frame` image reader (traversal/symlink safety,
+caching, pass-through, error matrix), and the `/files/` route (traversal,
+ranges, content types, prefix restriction).
 
 ## Notes / roadmap
 
