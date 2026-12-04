@@ -1,12 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { withPublicUrls, publicBaseUrl } from "../src/public-url.js";
+import { withPublicUrls, publicBaseUrl, snapshotPublicUrlsEnabled } from "../src/public-url.js";
 
 const PREV = process.env.PUBLIC_BASE_URL;
+const PREV_SNAP = process.env.SNAPSHOT_PUBLIC_URLS;
 
 function setBase(v) {
   if (v === undefined) delete process.env.PUBLIC_BASE_URL;
   else process.env.PUBLIC_BASE_URL = v;
+}
+
+function setSnapshotUrls(v) {
+  if (v === undefined) delete process.env.SNAPSHOT_PUBLIC_URLS;
+  else process.env.SNAPSHOT_PUBLIC_URLS = v;
 }
 
 test("no PUBLIC_BASE_URL: entries are returned unchanged", () => {
@@ -28,12 +34,43 @@ test("renders/ entries get a URL rooted at the workspace with encoded segments",
   assert.equal(out[1].url, "https://files.example.net/files/proj/renders/frames/f_000001.png");
 });
 
-test("snapshots and anything outside renders/ NEVER get a url", () => {
+test("snapshots/ entries get a url alongside renders/ by default (SNAPSHOT_PUBLIC_URLS on)", () => {
   setBase("https://files.example.net");
+  setSnapshotUrls(undefined);
+  assert.equal(snapshotPublicUrlsEnabled(), true);
+  const out = withPublicUrls([
+    "/files/proj/snapshots/frame-02-at-76.58s.png",
+    "/files/proj/snapshots/contact-sheet.jpg",
+  ]);
+  assert.deepEqual(out[0], {
+    path: "/files/proj/snapshots/frame-02-at-76.58s.png",
+    url: "https://files.example.net/files/proj/snapshots/frame-02-at-76.58s.png",
+  });
+  assert.equal(out[1].url, "https://files.example.net/files/proj/snapshots/contact-sheet.jpg");
+  setSnapshotUrls(PREV_SNAP);
+  setBase(PREV);
+});
+
+test("SNAPSHOT_PUBLIC_URLS=false: only renders/ get a url", () => {
+  setBase("https://files.example.net");
+  for (const kill of ["false", "0", "no", "off", "FALSE"]) {
+    setSnapshotUrls(kill);
+    assert.equal(snapshotPublicUrlsEnabled(), false);
+    const in2 = ["/files/proj/snapshots/shot_1.png", "/files/proj/renders/a.mp4"];
+    const out = withPublicUrls(in2);
+    assert.equal(typeof out[0], "string");
+    assert.equal(out[1].url, "https://files.example.net/files/proj/renders/a.mp4");
+  }
+  setSnapshotUrls(PREV_SNAP);
+});
+
+test("assets, sources, the plain renders dir and non-entries NEVER get a url", () => {
+  setBase("https://files.example.net");
+  setSnapshotUrls(undefined);
   const in2 = [
-    "/files/proj/snapshots/shot_1.png",
     "/files/proj/index.html",
     "/files/proj/assets/logo.png",
+    "/files/proj/snapshots",
     "/files/proj/renders",
     "not-a-file-entry",
   ];
@@ -42,6 +79,7 @@ test("snapshots and anything outside renders/ NEVER get a url", () => {
     assert.equal(typeof out[i], "string");
     assert.equal(out[i], in2[i]);
   }
+  setSnapshotUrls(PREV_SNAP);
 });
 
 test("trailing slashes are stripped from PUBLIC_BASE_URL", () => {
@@ -72,3 +110,5 @@ test("non-string entries stay untouched", () => {
 // restore env for subsequent test files if run in-process
 if (PREV === undefined) delete process.env.PUBLIC_BASE_URL;
 else process.env.PUBLIC_BASE_URL = PREV;
+if (PREV_SNAP === undefined) delete process.env.SNAPSHOT_PUBLIC_URLS;
+else process.env.SNAPSHOT_PUBLIC_URLS = PREV_SNAP;

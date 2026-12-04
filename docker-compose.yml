@@ -22,8 +22,14 @@ services:
       HF_JOB_TAIL_LINES: ${HF_JOB_TAIL_LINES:-200}
       HF_RANDOMIZE_OUTPUT: ${HF_RANDOMIZE_OUTPUT:-true}
       # Must match the hf-files router host below. When set, render jobs
-      # return a public download `url per file under <project>/renders/**`
+      # return a public download `url` per file under <project>/renders/**
+      # — and snapshot jobs too (files[].url), kill-switchable below.
+      # NOTE: snapshot URLs only resolve once the router regex also serves
+      # snapshots/** (see docs/traefik.md); names are guessable by design.
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-https://files.librechat.home.pantek.ch}
+      # Kill switch for snapshot files[].url (default on). false keeps
+      # snapshots internal even when PUBLIC_BASE_URL is set.
+      SNAPSHOT_PUBLIC_URLS: ${SNAPSHOT_PUBLIC_URLS:-}
       # Defence in depth only: leave empty (the Traefik router already restricts).
       HF_FILES_PUBLIC_PREFIX_ONLY: ${HF_FILES_PUBLIC_PREFIX_ONLY:-}
       # BASE_URL must point at the sglang-omni box; model/voice match that deployment

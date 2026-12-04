@@ -20,6 +20,14 @@ Two mechanisms make the URLs safe to publish without login:
   when Traefik carries the restriction; enable it if you also serve files
   through other proxies.
 
+> **Opt-in for snapshots:** snapshot files also carry token-free `url`s once
+> `PUBLIC_BASE_URL` is set (kill switch `SNAPSHOT_PUBLIC_URLS`, default on),
+> but their names are timestamped and therefore **guessable**. If — and only
+> if — you want those URLs to resolve, widen the router regexes below from
+> `/files/[^/]+/renders/.+` to `/files/[^/]+/(?:renders|snapshots)/.+` in
+> *both* routers. Without that change the snapshot URLs simply 404 at the
+> proxy, which is the safe default. See the privacy note in the README.
+
 ---
 
 ## Option A — Docker labels (extends `docker-compose.yml`)
@@ -136,7 +144,8 @@ Notes:
 | Path | Visibility |
 |---|---|
 | `/files/{p}/renders/{file}` | public (Traefik-injected token, unguessable names) |
-| `/files/{p}/snapshots/…`, `/assets/…`, sources | server-internal (router regex 404s them first) |
+| `/files/{p}/snapshots/…` | internal by default; 404s at the router — public only after the opt-in regex above is applied (then the URLs come from job results, guessable names, `SNAPSHOT_PUBLIC_URLS` kill switch) |
+| `/files/{p}/assets/…`, sources | server-internal (router regex 404s them first) |
 | `POST /mcp` | internal; LibreChat connects over the docker network (`http://hyperframes-mcp:8080/mcp`) or another **token-protected** host — clients send their own `Authorization` header, do not reuse the injection middleware there |
 | `GET /jobs`, `/jobs/<id>`, `/health` | internal only |
 

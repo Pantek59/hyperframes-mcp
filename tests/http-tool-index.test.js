@@ -8,9 +8,14 @@ import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import sharp from "sharp";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// §1.1 — registered description, verbatim (acceptance criterion).
+const READ_FRAME_DESCRIPTION =
+  'Read an image file produced by this server (under the project\'s snapshots/, renders/ or assets/ directory, e.g. "snapshots/frame-1-at-12.0s.png") and return it as an MCP image content block, downscaled for token-efficient visual inspection. Read-only. Use after snapshot_frames to let the model visually verify render output.';
 
 async function unusedPort() {
   const server = createServer();
@@ -75,6 +80,7 @@ test("HTTP tool index advertises TTS API", { timeout: 15000 }, async (t) => {
       TTS_API_API_KEY: "",
       TTS_API_TIMEOUT_MS: "5000",
       HF_WAIT_MAX_MS: "5000",
+      PUBLIC_BASE_URL: "https://files.example.net",
     },
     stdio: "ignore",
   });
@@ -118,6 +124,7 @@ test("HTTP tool index advertises TTS API", { timeout: 15000 }, async (t) => {
   assert.ok(index.tools.includes("comfyui_status"));
   assert.ok(index.tools.includes("HiggsAudio_TTS"));
   assert.ok(index.tools.includes("whisperx_transcribe"));
+  assert.ok(index.tools.includes("read_frame"));
 
   const mcp = await fetch(`${url}/mcp`, {
     method: "POST",
@@ -135,6 +142,9 @@ test("HTTP tool index advertises TTS API", { timeout: 15000 }, async (t) => {
   assert.ok(toolResponse.result.tools.some((tool) => tool.name === "comfyui_status"));
   assert.ok(toolResponse.result.tools.some((tool) => tool.name === "HiggsAudio_TTS"));
   assert.ok(toolResponse.result.tools.some((tool) => tool.name === "whisperx_transcribe"));
+  const readFrameTool = toolResponse.result.tools.find((tool) => tool.name === "read_frame");
+  assert.ok(readFrameTool, "read_frame is advertised over MCP");
+  assert.equal(readFrameTool.description, READ_FRAME_DESCRIPTION);
   const fishTool = toolResponse.result.tools.find((tool) => tool.name === "fish_audio_tts");
   assert.ok(fishTool?.inputSchema?.properties?.voice, "fish_audio_tts advertises the global-voice param");
 
@@ -211,4 +221,45 @@ test("HTTP tool index advertises TTS API", { timeout: 15000 }, async (t) => {
   assert.equal(higgsDownDetail.base_url, ttsUrl);
   assert.match(higgsDownDetail.error, /ECONNREFUSED/);
   assert.ok(higgsDownDetail.local_queue);
+
+  // ── read_frame: an image next to the narration turns into an image block ──
+  // read_frame requires the project marker (index.html), like every project tool.
+  await writeFile(path.join(workspace, "project", "index.html"), "<html></html>");
+  await writeFile(
+    path.join(workspace, "project", "assets", "logo.png"),
+    await sharp({ create: { width: 320, height: 200, channels: 3, background: "rgb(10,10,200)" } })
+      .png()
+      .toBuffer()
+  );
+  const frame = await callTool("read_frame", { project: "project", path: "assets/logo.png" });
+  assert.equal(frame.result.isError, false, "read_frame happy path must not be an error");
+  assert.equal(frame.result.content.length, 1, "exactly one content block");
+  const block = frame.result.content[0];
+  assert.equal(block.type, "image");
+  assert.equal(block.mimeType, "image/jpeg");
+  const jpeg = Buffer.from(block.data, "base64");
+  const jpgMeta = await sharp(jpeg).metadata();
+  assert.equal(jpgMeta.format, "jpeg");
+  assert.equal(jpgMeta.width, 320);
+  const sc = frame.result.structuredContent;
+  assert.ok(sc, "structuredContent is present on success");
+  assert.equal(sc.project, "project");
+  assert.equal(sc.file, "assets/logo.png");
+  assert.equal(sc.sourceWidth, 320);
+  assert.equal(sc.encodedWidth, 320);
+  assert.equal(sc.cacheHit, false);
+
+  // read_frame domain error: traversal attempt → isError text, exact prefix,
+  // no stack traces, no absolute paths
+  const escape = await callTool("read_frame", { project: "project", path: "../escape.png" });
+  assert.equal(escape.result.isError, true);
+  assert.match(escape.result.content[0].text, /^read_frame: invalid argument path/);
+  assert.ok(!escape.result.content[0].text.includes(workspace), "workspace path must not leak");
+
+  // ── share_asset: token-free URL + size in the response ───────────────────
+  const shared = await callTool("share_asset", { project: "project", filename: "narration/script.txt" });
+  const sharedDetail = JSON.parse(shared.result.content[0].text);
+  assert.ok("size" in sharedDetail, "share_asset response includes the byte size");
+  assert.equal(sharedDetail.size, "Read this aloud.".length);
+  assert.match(sharedDetail.url, /^https:\/\/files\.example\.net\/files\/project\/renders\/[0-9a-f]{32}-script\.txt$/);
 });
