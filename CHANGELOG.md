@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.1 (2026-12-04)
+
+### Changed
+
+- `read_frame` success results now append a **one-line provenance text block**
+  after the image block — e.g.
+  `read_frame: snapshots/frame-02-at-76.58s.png · 1920×1080 → 1024×576 JPEG · 97242 B · cacheHit=false`.
+  Rationale: the original spec mandated a single image block with no trailing
+  text (`structuredContent` was meant to carry the facts), but production
+  clients (LibreChat harness) drop `structuredContent`, leaving the model
+  without dimensions/cache provenance. One compact line (~25 tokens) restores
+  it without bloating context. The image block itself is unchanged, remains
+  first, and `structuredContent` is still emitted for clients that keep it.
+
 ## 0.3.0 (2026-12-04)
 
 Additive release: multimodal in-context image inspection plus token-free

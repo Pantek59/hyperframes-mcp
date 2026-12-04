@@ -65,10 +65,15 @@ test("downscales a 1920×1080 snapshot to the requested width, aspect preserved"
 
   const out = await readFrame({ workspace, project: "project", relPath: "snapshots/frame-02-at-76.58s.png" });
   assert.equal(out.isError, false);
-  assert.equal(out.content.length, 1);
+  assert.equal(out.content.length, 2);
   const block = out.content[0];
   assert.equal(block.type, "image");
   assert.equal(block.mimeType, "image/jpeg");
+  // provenance line: structuredContent is client-advisory, so the facts also
+  // ride along as a one-line text block after the image block
+  const facts = out.content[1];
+  assert.equal(facts.type, "text");
+  assert.match(facts.text, /^read_frame: snapshots\/frame-02-at-76\.58s\.png · 1920×1080 → 1024×576 JPEG · \d+ B · cacheHit=false$/);
   const decoded = sharp(Buffer.from(block.data, "base64"));
   const meta = await decoded.metadata();
   assert.equal(meta.format, "jpeg");

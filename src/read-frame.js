@@ -249,7 +249,16 @@ export async function pruneCache(workspace, keepPath) {
 // ── Result builders ───────────────────────────────────────────────────────────
 function imageResult(outBuf, meta) {
   return {
-    content: [{ type: "image", mimeType: "image/jpeg", data: outBuf.toString("base64") }],
+    content: [
+      { type: "image", mimeType: "image/jpeg", data: outBuf.toString("base64") },
+      {
+        type: "text",
+        // One compact provenance line. structuredContent is advisory and some
+        // multimodal clients drop it entirely (observed in production), so the
+        // facts ride along as a single lean text block after the image block.
+        text: `read_frame: ${meta.file} · ${meta.sourceWidth}×${meta.sourceHeight} → ${meta.encodedWidth}×${meta.encodedHeight} JPEG · ${meta.encodedBytes} B · cacheHit=${meta.cacheHit}`,
+      },
+    ],
     structuredContent: meta,
     isError: false,
   };
