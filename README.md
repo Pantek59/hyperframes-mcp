@@ -98,10 +98,14 @@ read_frame(project, files[4].path, max_width=1280)
 
 - Accepts images under the project's `snapshots/`, `renders/` or `assets/`
   (PNG / JPG / JPEG / WebP; type verified by magic bytes, ≤ 32 MB source).
-- Returns exactly one content block: a re-encoded **JPEG** (alpha flattened
+- Returns one content block: a re-encoded **JPEG** (alpha flattened
   onto white, EXIF stripped) at `max_width` (default 1024, 128–1920) with
   `quality` (default 80, 40–95); small JPEGs pass through byte-identical.
   Typical 1920×1080 frame → ~80–150 KB, keeping the context lean.
+- **Provenance:** the image block is followed by a one-line fact block —
+  `read_frame: <file> · <sourceW>×<sourceH> → <encodedW>×<encodedH> JPEG ·
+  <bytes> B · cacheHit=…` — because some clients (observed in production)
+  drop `structuredContent`; this keeps the provenance visible to the model.
 - `structuredContent` carries the facts (`file`, `project`, source/encoded
   dimensions and byte sizes, `cacheHit`); clients that drop it still get the
   image block.

@@ -233,7 +233,7 @@ test("HTTP tool index advertises TTS API", { timeout: 15000 }, async (t) => {
   );
   const frame = await callTool("read_frame", { project: "project", path: "assets/logo.png" });
   assert.equal(frame.result.isError, false, "read_frame happy path must not be an error");
-  assert.equal(frame.result.content.length, 1, "exactly one content block");
+  assert.equal(frame.result.content.length, 2, "one image block + one provenance text line");
   const block = frame.result.content[0];
   assert.equal(block.type, "image");
   assert.equal(block.mimeType, "image/jpeg");
@@ -241,6 +241,9 @@ test("HTTP tool index advertises TTS API", { timeout: 15000 }, async (t) => {
   const jpgMeta = await sharp(jpeg).metadata();
   assert.equal(jpgMeta.format, "jpeg");
   assert.equal(jpgMeta.width, 320);
+  const provenance = frame.result.content[1];
+  assert.equal(provenance.type, "text");
+  assert.match(provenance.text, /^read_frame: assets\/logo\.png · 320×200 → 320×200 JPEG · \d+ B · cacheHit=false$/);
   const sc = frame.result.structuredContent;
   assert.ok(sc, "structuredContent is present on success");
   assert.equal(sc.project, "project");
