@@ -35,7 +35,7 @@ function makeWav() {
   wav.writeUInt16LE(1, 20);
   wav.writeUInt16LE(1, 22);
   wav.writeUInt32LE(8000, 24);
-  wav.writeUInt32LE(16000, 28);
+  wav.writeUInt16LE(1, 28);
   wav.writeUInt16LE(2, 32);
   wav.writeUInt16LE(16, 34);
   wav.write("data", 36);
@@ -125,6 +125,9 @@ test("HTTP tool index advertises TTS API", { timeout: 15000 }, async (t) => {
   assert.ok(index.tools.includes("HiggsAudio_TTS"));
   assert.ok(index.tools.includes("whisperx_transcribe"));
   assert.ok(index.tools.includes("read_frame"));
+  assert.ok(index.tools.includes("audit_composition"));
+  assert.ok(index.tools.includes("ping_frame"));
+  assert.ok(index.tools.includes("read_project_file"));
 
   const mcp = await fetch(`${url}/mcp`, {
     method: "POST",
@@ -145,6 +148,9 @@ test("HTTP tool index advertises TTS API", { timeout: 15000 }, async (t) => {
   const readFrameTool = toolResponse.result.tools.find((tool) => tool.name === "read_frame");
   assert.ok(readFrameTool, "read_frame is advertised over MCP");
   assert.equal(readFrameTool.description, READ_FRAME_DESCRIPTION);
+  assert.ok(toolResponse.result.tools.some((tool) => tool.name === "audit_composition"));
+  assert.ok(toolResponse.result.tools.some((tool) => tool.name === "ping_frame"));
+  assert.ok(toolResponse.result.tools.some((tool) => tool.name === "read_project_file"));
   const fishTool = toolResponse.result.tools.find((tool) => tool.name === "fish_audio_tts");
   assert.ok(fishTool?.inputSchema?.properties?.voice, "fish_audio_tts advertises the global-voice param");
 
@@ -222,6 +228,39 @@ test("HTTP tool index advertises TTS API", { timeout: 15000 }, async (t) => {
   assert.match(higgsDownDetail.error, /ECONNREFUSED/);
   assert.ok(higgsDownDetail.local_queue);
 
+  // ── read_project_file: text + sha256, project-confined ───────────────
+  await writeFile(
+    path.join(workspace, "project", "index.html"),
+    "<html><body>QC fixture</body></html>"
+  );
+  const readFile = await callTool("read_project_file", { project: "project", path: "index.html" });
+  const readDetail = JSON.parse(readFile.result.content[0].text);
+  assert.equal(readDetail.encoding, "utf8");
+  assert.equal(readDetail.size, readDetail.content.length);
+  assert.equal(readDetail.content, "<html><body>QC fixture</body></html>");
+  const crypto = await import("node:crypto");
+  assert.equal(
+    readDetail.sha256,
+    crypto.createHash("sha256").update(readDetail.content, "utf8").digest("hex")
+  );
+  const readEscape = await callTool("read_project_file", { project: "project", path: "../jobs/x" });
+  assert.equal(readEscape.result.isError, true);
+  assert.match(readEscape.result.content[0].text, /ruta fuera del proyecto/);
+
+  // ── ping_frame: the host passthrough spike — real MCP image block, stable ──
+  const ping = await callTool("ping_frame");
+  const pingBlocks = ping.result?.content ?? [];
+  const pingBlock = pingBlocks.find((c) => c.type === "image");
+  assert.ok(pingBlock, "ping_frame must return an image content block");
+  assert.equal(pingBlock.mimeType, "image/png");
+  const pattern = Buffer.from(pingBlock.data, "base64");
+  assert.deepEqual(pattern.subarray(0, 4), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  const pingProvenance = pingBlocks.find((c) => c.type === "text");
+  assert.match(pingProvenance.text, /sha256 [0-9a-f]{64}/);
+  const ping2 = await callTool("ping_frame");
+  const png2 = ping2.result.content.find((c) => c.type === "image");
+  assert.ok(png2.data === pingBlock.data, "ping_frame pattern is byte-identical across calls");
+
   // ── read_frame: an image next to the narration turns into an image block ──
   // read_frame requires the project marker (index.html), like every project tool.
   await writeFile(path.join(workspace, "project", "index.html"), "<html></html>");
@@ -252,6 +291,22 @@ test("HTTP tool index advertises TTS API", { timeout: 15000 }, async (t) => {
   assert.equal(sc.encodedWidth, 320);
   assert.equal(sc.cacheHit, false);
 
+  // read_frame format=png: lossless pass-through of the PNG source — no
+  // recompression, alpha-capable, the measurement-grade channel.
+  const pngRead = await callTool("read_frame", { project: "project", path: "assets/logo.png", format: "png" });
+  assert.equal(pngRead.result.isError, false);
+  const pngBlock = pngRead.result.content[0];
+  assert.equal(pngBlock.type, "image");
+  assert.equal(pngBlock.mimeType, "image/png");
+  const pngMeta = await sharp(Buffer.from(pngBlock.data, "base64")).metadata();
+  assert.equal(pngMeta.format, "png");
+  assert.equal(pngMeta.width, 320);
+  assert.match(
+    pngRead.result.content[1].text,
+    /^read_frame: assets\/logo\.png · 320×200 → 320×200 PNG · \d+ B · cacheHit=false$/
+  );
+  assert.equal(pngRead.result.structuredContent.format, "png");
+
   // read_frame domain error: traversal attempt → isError text, exact prefix,
   // no stack traces, no absolute paths
   const escape = await callTool("read_frame", { project: "project", path: "../escape.png" });
@@ -259,7 +314,7 @@ test("HTTP tool index advertises TTS API", { timeout: 15000 }, async (t) => {
   assert.match(escape.result.content[0].text, /^read_frame: invalid argument path/);
   assert.ok(!escape.result.content[0].text.includes(workspace), "workspace path must not leak");
 
-  // ── share_asset: token-free URL + size in the response ───────────────────
+  // ── share_asset: token-free URL + size in the response ─────────────
   const shared = await callTool("share_asset", { project: "project", filename: "narration/script.txt" });
   const sharedDetail = JSON.parse(shared.result.content[0].text);
   assert.ok("size" in sharedDetail, "share_asset response includes the byte size");
