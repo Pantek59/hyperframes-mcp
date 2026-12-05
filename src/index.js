@@ -151,7 +151,7 @@ const rel = (abs) => path.relative(WORKSPACE, abs) || ".";
 function jobFiles(job) {
   if (!job.outputDir || !job.outputs || job.outputs.length === 0) return [];
   // Posix-style relative paths — withPublicUrls()' regexes (and the /files/
-  // route) are separator-sensitive (`p\nsnapshots` would never match), and the
+  // route) are separator-sensitive (`p\snapshots` would never match), and the
   // tests assert forward-slash shapes on every platform.
   const relDir = path.relative(WORKSPACE, job.outputDir).split(path.sep).join("/");
   return job.outputs.map((f) => `/files/${relDir}/${f}`);
@@ -950,8 +950,7 @@ function buildServer() {
     "list_jobs",
     {
       description: "Lista los jobs recientes (más nuevos primero) y el estado de la cola.",
-      inputSchema: { limit: z.number().optional().describe("Máximo de jobs (def 20)"),
-      },
+      inputSchema: { limit: z.number().optional().describe("Máximo de jobs (def 20)") },
     },
     async ({ limit }) => {
       const jobs = queue.list(limit || 20).map((j) => ({
