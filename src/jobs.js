@@ -7,16 +7,22 @@
  * survives container restarts, plus a bounded in-memory tail of the CLI log.
  */
 import { EventEmitter } from "node:events";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { createReadStream, promises as fs } from "node:fs";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 
 const JOBS_DIR = path.resolve(process.env.HF_JOBS_DIR || "/data/jobs");
 const CONCURRENCY = Math.max(1, parseInt(process.env.HF_JOB_CONCURRENCY || "1", 10));
 const TAIL_LINES = Math.max(20, parseInt(process.env.HF_JOB_TAIL_LINES || "200", 10));
 
 const TERMINAL = new Set(["succeeded", "failed", "canceled"]);
+
+// When hashOutputs is enabled, per-file sha256+size is computed for at most
+// this many output files (determinism fingerprints for snapshot QA).
+const MAX_HASHED_OUTPUTS = 40;
+const MAX_HASHED_BYTES = 64 * 1024 * 1024;
 
 // Cap for the artifact manifest collected per job, so a huge png-sequence
 // render (one file per frame) cannot flood job results.
@@ -135,7 +141,7 @@ export class JobQueue extends EventEmitter {
     this.runners.set(kind, runner);
   }
 
-  enqueue({ kind, project, argv, cwd, timeoutMs, outputDir, params = {} }) {
+  enqueue({ kind, project, argv, cwd, timeoutMs, outputDir, hashOutputs = false, params = {} }) {
     if (!this.runners.has(kind)) throw new Error(`No runner registered for job kind: ${kind}`);
     if (params === null || typeof params !== "object" || Array.isArray(params)) {
       throw new TypeError("Job params must be a serializable object");
@@ -166,6 +172,8 @@ export class JobQueue extends EventEmitter {
       error: null,
       outputDir: outputDir || null,
       outputs: [],
+      hashOutputs: !!hashOutputs,
+      outputMeta: [],
       artifacts: [],
       warnings: [],
       tail: [],
@@ -239,6 +247,38 @@ export class JobQueue extends EventEmitter {
     return normalized;
   }
 
+  /** sha256 + size per output file (hashOutputs jobs only; snapshot QA fingerprints). */
+  async #hashOutputs(rec) {
+    // Posix-style relative dir — matches jobFiles()' /files/ links on any OS.
+    const wsRelDir = path.relative(this.workspace, rec.outputDir).split(path.sep).join("/");
+    const meta = [];
+    for (const name of rec.outputs.slice(0, MAX_HASHED_OUTPUTS)) {
+      const fp = path.join(rec.outputDir, ...name.split("/"));
+      const entry = {
+        file: name,
+        path: `/files/${[...wsRelDir.split("/"), ...name.split("/")]
+          .filter(Boolean)
+          .map(encodeURIComponent)
+          .join("/")}`,
+        size: null,
+        sha256: null,
+      };
+      try {
+        const st = await fs.stat(fp);
+        if (st.isFile() && st.size <= MAX_HASHED_BYTES) {
+          entry.size = st.size;
+          const hash = createHash("sha256");
+          await pipeline(createReadStream(fp), hash);
+          entry.sha256 = hash.digest("hex");
+        }
+      } catch {
+        // Keep the placeholder entry; hashing is best-effort.
+      }
+      meta.push(entry);
+    }
+    return meta;
+  }
+
   async #run(rec) {
     this.running += 1;
     const controller = new AbortController();
@@ -268,6 +308,7 @@ export class JobQueue extends EventEmitter {
       rec.finishedAt = nowIso();
       if (status === "succeeded" && rec.outputDir) {
         rec.outputs = await listDirEntries(rec.outputDir);
+        if (rec.hashOutputs) rec.outputMeta = await this.#hashOutputs(rec);
       }
       await this.#persist(rec);
       this.children.delete(rec.id);

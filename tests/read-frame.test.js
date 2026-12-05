@@ -83,6 +83,7 @@ test("downscales a 1920×1080 snapshot to the requested width, aspect preserved"
   assert.deepEqual(out.structuredContent, {
     file: "snapshots/frame-02-at-76.58s.png",
     project: "project",
+    format: "jpeg",
     sourceWidth: 1920,
     sourceHeight: 1080,
     sourceBytes: out.structuredContent.sourceBytes,
@@ -108,6 +109,121 @@ test("narrow snapshots are not upscaled; max_width caps the output width", async
   const meta = await sharp(Buffer.from(out.content[0].data, "base64")).metadata();
   assert.equal(meta.width, 800); // min(source, target)
   assert.equal(meta.height, 450);
+});
+
+test("format=png: same-format source within the caps passes through byte-identical", async (t) => {
+  const { workspace, projectDir } = await makeProject(t);
+  const png = await putPngSnapshot(t, projectDir, "frame-3-at-45s.png", 800, 450);
+  assert.ok(png.length <= 1024 * 1024, "fixture must stay under the PNG pass-through cap");
+
+  const out = await readFrame({
+    workspace,
+    project: "project",
+    relPath: "snapshots/frame-3-at-45s.png",
+    format: "png",
+  });
+  assert.equal(out.isError, false);
+  assert.equal(out.content[0].mimeType, "image/png");
+  assert.ok(Buffer.from(out.content[0].data, "base64").equals(png), "bytes must be identical");
+  assert.match(
+    out.content[1].text,
+    /^read_frame: snapshots\/frame-3-at-45s\.png · 800×450 → 800×450 PNG · \d+ B · cacheHit=false$/
+  );
+  assert.equal(out.structuredContent.format, "png");
+  assert.equal(out.structuredContent.encodedBytes, png.length);
+
+  // Second call hits the dedicated .png cache entry (mtime unchanged).
+  const second = await readFrame({
+    workspace,
+    project: "project",
+    relPath: "snapshots/frame-3-at-45s.png",
+    format: "png",
+  });
+  assert.equal(second.structuredContent.cacheHit, true);
+  assert.ok(Buffer.from(second.content[0].data, "base64").equals(png));
+  const cachedFiles = await readdir(path.join(projectDir, ".hyperframes", "read-frame-cache"));
+  assert.ok(cachedFiles.some((f) => f.endsWith(".png")), "PNG pass-through is cached under .png");
+});
+
+test("format=png: wider-than-max_width source is re-encoded losslessly at the target width", async (t) => {
+  const { workspace, projectDir } = await makeProject(t);
+  const png = await putPngSnapshot(t, projectDir, "frame-4-at-60s.png", 1600, 900);
+  const out = await readFrame({
+    workspace,
+    project: "project",
+    relPath: "snapshots/frame-4-at-60s.png",
+    format: "png",
+    maxWidth: 320,
+  });
+  const decoded = Buffer.from(out.content[0].data, "base64");
+  assert.ok(!decoded.equals(png), "must be re-encoded, not passed through");
+  const meta = await sharp(decoded).metadata();
+  assert.equal(meta.format, "png");
+  assert.equal(meta.width, 320);
+  assert.ok(Math.abs(meta.height - 180) <= 1);
+  assert.match(out.content[1].text, / → 320×(?:179|180) PNG · \d+ B · cacheHit=false$/);
+});
+
+test("format=png: alpha is preserved (no flattening, unlike jpeg)", async (t) => {
+  const { workspace, projectDir } = await makeProject(t);
+  await writeFile(
+    path.join(projectDir, "snapshots", "overlay.png"),
+    await transparentPngBytes(400, 300)
+  );
+  const out = await readFrame({
+    workspace,
+    project: "project",
+    relPath: "snapshots/overlay.png",
+    format: "png",
+    maxWidth: 200,
+  });
+  const decoded = Buffer.from(out.content[0].data, "base64");
+  const meta = await sharp(decoded).metadata();
+  assert.equal(meta.format, "png");
+  assert.equal(meta.channels, 4, "PNG output keeps its alpha channel");
+  assert.equal(decoded[25], 6, "IHDR colour type must be RGBA (6)");
+});
+
+test("format=png: cross-format (jpeg source → png) and (png source → jpeg) both transcode", async (t) => {
+  const { workspace, projectDir } = await makeProject(t);
+  const jpeg = await smallJpegBytes({ width: 500, height: 300 });
+  await writeFile(path.join(projectDir, "assets", "photo.jpg"), jpeg);
+
+  const pngFromJpeg = await readFrame({
+    workspace,
+    project: "project",
+    relPath: "assets/photo.jpg",
+    format: "png",
+  });
+  const pngMeta = await sharp(Buffer.from(pngFromJpeg.content[0].data, "base64")).metadata();
+  assert.equal(pngMeta.format, "png");
+  assert.equal(pngFromJpeg.structuredContent.format, "png");
+  assert.equal(pngFromJpeg.content[0].mimeType, "image/png");
+  assert.match(pngFromJpeg.content[1].text, / → 500×300 PNG · /);
+
+  // png source + default format (jpeg) already covered above;
+  // quality is a no-op for png output but must not error:
+  const pngNoQuality = await readFrame({
+    workspace,
+    project: "project",
+    relPath: "assets/photo.jpg",
+    format: "png",
+    quality: 60,
+  });
+  assert.equal(pngNoQuality.structuredContent.format, "png");
+});
+
+test("format validation rejects unsupported encodings", async (t) => {
+  const { workspace, projectDir } = await makeProject(t);
+  await putPngSnapshot(t, projectDir, "frame-5.png", 100, 100);
+  await expectError(
+    readFrame({ workspace, project: "project", relPath: "snapshots/frame-5.png", format: "webp" }),
+    "read_frame: invalid argument format: webp"
+  );
+  await expectError(
+    readFrame({ workspace, project: "project", relPath: "snapshots/frame-5.png", format: 7 }),
+    "read_frame: invalid argument format: 7"
+  );
 });
 
 test("pass-through: small JPEG under the width/byte caps returns byte-identical content", async (t) => {
@@ -290,14 +406,17 @@ test("error messages never leak absolute disk paths", async (t) => {
   }
 });
 
-test("cache key covers project, file identity, mtime, width and quality", async () => {
+test("cache key covers project, file identity, mtime, width, quality and format", async () => {
   const a = cacheKeyText({ project: "p", realPath: "/x/f.png", mtimeMs: 1, maxWidth: 1024, quality: 80 });
   const b = cacheKeyText({ project: "p", realPath: "/x/f.png", mtimeMs: 2, maxWidth: 1024, quality: 80 });
   const c = cacheKeyText({ project: "p", realPath: "/x/f.png", mtimeMs: 1, maxWidth: 1280, quality: 80 });
   const d = cacheKeyText({ project: "p", realPath: "/x/f.png", mtimeMs: 1, maxWidth: 1024, quality: 90 });
+  const e = cacheKeyText({ project: "p", realPath: "/x/f.png", mtimeMs: 1, maxWidth: 1024, quality: 80, format: "png" });
   assert.notEqual(a, b);
   assert.notEqual(a, c);
   assert.notEqual(a, d);
+  // omitted format defaults to jpeg — a png request must never hit a jpeg entry
+  assert.notEqual(a, e);
 });
 
 test("pruneCache keeps the newest entries within the limit and never deletes keepPath", async (t) => {

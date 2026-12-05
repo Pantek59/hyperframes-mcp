@@ -32,9 +32,11 @@ mcpServers:
 
 - Agent name e.g. **HyperFrames Studio Agent**
 - **Tools**: enable the HyperFrames MCP tools (list_projects, list_assets,
-  write_project_file, tts_generate, fish_audio_tts, tts_upload_voice,
-  list_voices, HiggsAudio_TTS, share_asset, whisperx_transcribe, render_video,
-  snapshot_frames, lint_project, create_project, get_job/list_jobs/wait_job/cancel_job)
+  write_project_file, read_project_file, tts_generate, fish_audio_tts,
+  tts_upload_voice, list_voices, HiggsAudio_TTS, share_asset,
+  whisperx_transcribe, render_video, snapshot_frames, read_frame, ping_frame,
+  audit_composition, lint_project, create_project,
+  get_job/list_jobs/wait_job/cancel_job)
 - **Instructions**: paste the block below (≈2.0k chars; fits the common
   2048-char instructions cap)).
 

@@ -1,5 +1,70 @@
 # Changelog
 
+## 0.4.0 (2026-12-05)
+
+Additive release on top of the 0.3.x QC channel: passthrough spike, objective
+geometry audits, source reads with fingerprints, and snapshot hash metadata.
+No existing tool's output shape changes (snapshot `files[]` gain `output_meta`
+only when `include_sha256=true`).
+
+### Added
+
+- **`ping_frame` tool (F0, spike).** Returns a tiny deterministic PNG
+  (64×64 checkerboard, `#ff7a59`/`#14181f`) as a standard MCP image block +
+  a provenance text line (byte size, fixed `sha256`). One call answers whether
+  the MCP client/host renders image content blocks into the model context —
+  if it strips them, server-side frame delivery is pointless until the host
+  is fixed, before investing more server-side work.
+- **`audit_composition` tool (F2).** Wraps the upstream CLI `hyperframes
+  check` (pinned v0.10.10) with `--json`: lint + runtime + layout (overlap /
+  edge-clipping with px rects) + motion blur + WCAG AA contrast, sampled
+  across one browser session. Inputs: `at` (exact capture-time timestamps),
+  `samples`, `at_transitions`, `max_issues`, `tolerance`, `strict`,
+  `snapshots` (persist contrast PNGs under `snapshots/`), `timeout_ms`
+  (`HF_CHECK_TIMEOUT_MS`, default 600 000). The CLI exit code encodes
+  findings; the JSON envelope (`ok` / per-section findings) is the source of
+  truth and is returned as-is. Objective geometry beats model eyeballs; the
+  image channel stays for aesthetics only.
+- **`read_project_file` tool.** Read-only sibling of `write_project_file`:
+  project-confined text/base64 reads returning
+  `{ project, path, size, sha256, encoding, content }` so agents can hash
+  sources (and small binaries) without a `/files/` round trip. Cap
+  `HF_READ_MAX_BYTES` (default 4 MB); symlink-safe via realpath containment.
+- **`snapshot_frames` `include_sha256` (F6c).** When set, the job record
+  carries `output_meta[]` — per output file `{ file, path, size, sha256 }`
+  (streamed hash, ≤ 40 files, ≤ 64 MB each, best-effort) — so the
+  determinism-fingerprint protocol no longer requires downloading each PNG
+  and hashing client-side. `get_job` / `wait_job` / `/jobs/<id>` expose the
+  same field.
+- **`read_frame` gains `format: "png"` (lossless measurement reads).**
+  Besides the default JPEG, `read_frame` can now return a lossless PNG:
+  alpha is preserved (no flattening, unlike JPEG), compression level is
+  fixed for stable re-encodes, and same-format PNG sources pass through
+  byte-identical when already ≤ `max_width` and ≤ 1 MB (JPEG keeps its
+  250 KB pass-through cap). The provenance line and `structuredContent`
+  (new `format` field) report which encoding was served: `… → 1024×576 PNG · …`.
+  Rationale: JPEG ringing blurs bar edges and hairlines; the geometric QC
+  questions (bar tops vs gridlines, overlap edges) need lossless pixels, and
+  PNG also serves alpha-preserving overlay inspection that JPEG cannot.
+  Cache keys now include the format (`.png` entries alongside `.jpg`,
+  LRU-pruned together); `quality` is accepted but is a no-op for PNG.
+
+### Fixed (platform)
+
+- `jobFiles()` emitted workspace-relative paths with `path.sep` — on Windows
+  the `p\snapshots` shape never matched the public-URL regexes and the
+  snapshot-URL tests (114–116) failed. Paths are now posix-styled on every
+  platform, matching the `/files/` route and the tests.
+- `tests/whisperx.test.js` hung forever on unprivileged Windows: the fake
+  whisperx executable is a shebang script, which `spawn` cannot exec there
+  (ENOENT), so the cancel-timeout test's busy-wait looped forever while the
+  success-path tests failed. The subprocess-launching tests are now
+  POSIX-only (`skip` on win32 by design, 7 tests), keep running on all
+  platforms the spawn-free failure-path tests, and the busy-wait gained a
+  15 s deadline instead of spinning forever. The 4 remaining Windows
+  failures are `EPERM` on symlink creation (privilege, not code) and were
+  already failing on a clean `main` checkout.
+
 ## 0.3.1 (2026-12-04)
 
 ### Changed

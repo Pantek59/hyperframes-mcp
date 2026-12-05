@@ -13,9 +13,11 @@ surface of the Studio.
 | `list_compositions` | Lists a project's compositions (JSON) |
 | `list_assets` | Read-only listing of user-uploaded files under `<project>/assets/` (path, size, type) |
 | `lint_project` | Runs the HyperFrames linter (a11y/layout/motion) |
+| `audit_composition` | Runs the upstream `hyperframes check` gate (lint + runtime + layout + motion + WCAG contrast) and returns its JSON envelope: `ok`, per-section findings with px rects and sample timestamps — deterministic geometry, no fabricated pixels. Prefer it over eyeballing frames; `snapshot_frames` + `read_frame` remain for pure aesthetics |
 | `render_video` | Renders a project/composition → mp4/webm/mov/gif/png-sequence |
-| `snapshot_frames` | Captures PNG frames for visual QA |
-| `read_frame` | Reads one snapshot/render/asset image and returns it as an image content block (downscaled JPEG) so multimodal models can visually inspect output in-context |
+| `snapshot_frames` | Captures PNG frames for visual QA (`include_sha256=true` adds `output_meta[]` with size + sha256 per PNG — determinism fingerprints without downloading) |
+| `read_frame` | Reads one snapshot/render/asset image and returns it as an image content block so multimodal models can visually inspect output in-context: re-encoded JPEG by default, or `format: "png"` (lossless, alpha preserved) for pixel-accurate measurement reads |
+| `ping_frame` | Diagnostic spike: returns a tiny deterministic PNG (64×64 checkerboard) as a standard MCP image block. One call proves whether the host renders MCP image blocks into the model context |
 | `tts_generate` | Reads a UTF-8 text file from `assets/` and generates a WAV asset via the configured OpenAI-compatible TTS-API (`voice` per call optional; evicted clones re-register automatically) |
 | `tts_upload_voice` | Voice cloning: registers a reference audio sample (from any project's `assets/`, or a file dropped directly into the global voice store root/`inbox/`) as a reusable `voice` — **one registry for both TTS backends**; consent required, `ref_text` (exact transcript) **required**. Samples + metadata live **globally** in `HF_VOICES_DIR` — never inside a project |
 | `list_voices` | Lists available voices (default + clones with upstream-availability and `fishReady` flags, plus unregistered `inbox/` drops waiting for registration) |
@@ -27,6 +29,7 @@ surface of the Studio.
 | `whisperx_transcribe` | Transcribes an audio file from `assets/` with local CPU WhisperX into a timed JSON transcript |
 | `create_project` | Scaffolds a new project from an example |
 | `write_project_file` | Writes/creates a file inside a project (HTML, CSS, SVG, JSON, base64 binaries) |
+| `read_project_file` | Read-only sibling of `write_project_file`: returns `{ content, size, sha256, encoding }` for a project file (text/base64, `HF_READ_MAX_BYTES` cap) — hashes sources/snapshots without downloading |
 | `get_job` | Status + log of a render/snapshot job |
 | `list_jobs` | Recent jobs and queue state |
 | `wait_job` | Blocks until a job finishes (or times out) |
@@ -102,13 +105,21 @@ read_frame(project, files[4].path, max_width=1280)
   onto white, EXIF stripped) at `max_width` (default 1024, 128–1920) with
   `quality` (default 80, 40–95); small JPEGs pass through byte-identical.
   Typical 1920×1080 frame → ~80–150 KB, keeping the context lean.
+- **`format: "png"` — the measurement-grade channel:** lossless PNG output
+  (alpha preserved, no flattening, fixed compression level). Same-format PNG
+  sources pass through byte-identical when they are already ≤ `max_width`
+  and ≤ 1 MB; otherwise a lossless-downscaled PNG is served. Use it when the
+  QC question is geometric — bar tops vs gridlines, overlap edges, text edges
+  — where JPEG ringing would blur the answer; JPEG stays the default for
+  aesthetic checks. Same-format bytes also skip the cache round trip.
 - **Provenance:** the image block is followed by a one-line fact block —
   `read_frame: <file> · <sourceW>×<sourceH> → <encodedW>×<encodedH> JPEG ·
   <bytes> B · cacheHit=…` — because some clients (observed in production)
-  drop `structuredContent`; this keeps the provenance visible to the model.
+  drop `structuredContent`; this keeps the provenance visible to the model
+  (`… → … PNG · …` for `format: "png"`).
 - `structuredContent` carries the facts (`file`, `project`, source/encoded
-  dimensions and byte sizes, `cacheHit`); clients that drop it still get the
-  image block.
+  dimensions and byte sizes, `format`, `cacheHit`); clients that drop it
+  still get the image block.
 - Read-only, cache-backed: encodes live once in
   `<project>/.hyperframes/read-frame-cache/` (sha1 of file+dimensions+mtime,
   LRU-pruned to 200 MB server-wide; `READ_FRAME_CACHE=false` disables it).
@@ -259,7 +270,7 @@ Compose interpolates `${MCP_AUTH_TOKEN}` from your `.env`:
       - traefik.enable=true
       - traefik.docker.network=dokploy-network
 
-      # ── public files host: renders only ────────────────────────────
+      # ── public files host: renders only ───────────────────────
       - "traefik.http.routers.hf-files.rule=Host(`files.<domain>`) && PathRegexp(`/files/[^/]+/renders/.+`)"
       - "traefik.http.routers.hf-files.entrypoints=websecure"
       - "traefik.http.routers.hf-files.service=hf-mcp-websecure"
@@ -429,6 +440,8 @@ curl -sI "https://files.<domain>/health"
 | `HF_ROOT` / `HF_CLI` | `/app/hf` | Upstream checkout / CLI entry |
 | `HF_RENDER_TIMEOUT_MS` | `1800000` | Render timeout (30 min) |
 | `HF_RANDOMIZE_OUTPUT` | `true` | Random unguessable `renders/<token>-<name>.mp4` outputs; `false` restores legacy `-o` handling |
+| `HF_READ_MAX_BYTES` | `4194304` | Max file size `read_project_file` returns (4 MB); larger binaries go through `/files/` or `read_frame` |
+| `HF_CHECK_TIMEOUT_MS` | `600000` | Timeout for `audit_composition`'s CLI check run |
 | `COMFYUI_BASE_URL` / `COMFYUI_API_KEY` | _(empty)_ | ComfyUI server used by `fish_audio_tts` and `comfyui_status` (API key optional, for proxies) |
 | `FISH_AUDIO_TIMEOUT_MS` | `900000` | Fish Audio TTS job timeout — keep generous, the first job downloads the model |
 | `FISH_AUDIO_LANGUAGE` | `de` | Default language for `fish_audio_tts` (per-call `language` wins) |
