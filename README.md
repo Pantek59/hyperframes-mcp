@@ -452,7 +452,6 @@ curl -sI "https://files.<domain>/health"
 | `HF_FILES_PUBLIC_PREFIX_ONLY` | _(off)_ | Optional: restrict `/files/` to `<project>/<prefix>/…` (`renders`, CSV list, or `true` = `renders`) |
 | `TTS_API_BASE_URL` | _(empty)_ | Base URL of OpenAI-compatible TTS endpoint (appends `/v1/audio/speech`); probe with `HiggsAudio_TTS` |
 | `TTS_API_MODEL` | _(empty)_ | TTS model identifier |
-| `TTS_API_VOICE` | _(empty)_ | TTS model identifier |
 | `TTS_API_VOICE` | _(empty)_ | TTS voice identifier |
 | `TTS_API_API_KEY` | _(empty)_ | Optional bearer token for TTS API |
 | `TTS_API_TIMEOUT_MS` | `300000` | TTS request timeout (5 min) |
