@@ -8,6 +8,16 @@ import { createWhisperXRunner } from "../src/whisperx.js";
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Windows: child_process.spawn cannot exec shebang scripts directly (ENOENT),
+// and node >= 21.7 refuses .cmd/.bat without shell:true (CVE-2024-27980).
+// The fake whisperx "executable" below is a POSIX script, so every test that
+// actually launches it is POSIX-only; the spawn-free failure-path tests keep
+// running on all platforms.
+const SPAWNS_FAKE = process.platform !== "win32";
+const SKIP_FAKE_SPAWN = SPAWNS_FAKE
+  ? false
+  : "Windows cannot spawn shebang scripts directly";
+
 const FAKE_WHISPERX = `#!/usr/bin/env node
 const fs = require("node:fs");
 const path = require("node:path");
@@ -97,7 +107,7 @@ function enqueue(queue, { language, timeoutMs } = {}) {
   });
 }
 
-test("runs the pinned CLI contract on CPU and publishes validated timed JSON", async (t) => {
+test("runs the pinned CLI contract on CPU and publishes validated timed JSON", { skip: SKIP_FAKE_SPAWN }, async (t) => {
   const { queue, assetsDir, modelCacheDir } = await makeQueue(t);
   const job = enqueue(queue, { language: "en" });
   const completed = await waitForFinished(queue, job.id);
@@ -123,7 +133,7 @@ test("runs the pinned CLI contract on CPU and publishes validated timed JSON", a
   await assert.rejects(() => access(outputDir));
 });
 
-test("reports missing word alignment while retaining segment timestamps", async (t) => {
+test("reports missing word alignment while retaining segment timestamps", { skip: SKIP_FAKE_SPAWN }, async (t) => {
   const { queue, assetsDir } = await makeQueue(t, { model: "unaligned" });
   const job = enqueue(queue);
   const completed = await waitForFinished(queue, job.id);
@@ -135,7 +145,7 @@ test("reports missing word alignment while retaining segment timestamps", async 
   assert.equal("words" in transcript.segments[0], false);
 });
 
-test("reports partial word alignment without inventing timestamps", async (t) => {
+test("reports partial word alignment without inventing timestamps", { skip: SKIP_FAKE_SPAWN }, async (t) => {
   const { queue, assetsDir } = await makeQueue(t, { model: "partial" });
   const job = enqueue(queue);
   const completed = await waitForFinished(queue, job.id);
@@ -146,7 +156,7 @@ test("reports partial word alignment without inventing timestamps", async (t) =>
   assert.deepEqual(transcript.segments[0].words[0], { word: "hello" });
 });
 
-test("reports model failures and cleans isolated subprocess output", async (t) => {
+test("reports model failures and cleans isolated subprocess output", { skip: SKIP_FAKE_SPAWN }, async (t) => {
   const { queue, modelCacheDir } = await makeQueue(t, { model: "missing-model" });
   const job = enqueue(queue);
   const completed = await waitForFinished(queue, job.id);
@@ -158,7 +168,7 @@ test("reports model failures and cleans isolated subprocess output", async (t) =
   await assert.rejects(() => access(args[args.indexOf("--output_dir") + 1]));
 });
 
-test("rejects malformed or oversized JSON output and removes temporary output", async (t) => {
+test("rejects malformed or oversized JSON output and removes temporary output", { skip: SKIP_FAKE_SPAWN }, async (t) => {
   for (const [model, limit, expected] of [
     ["malformed", undefined, /malformed UTF-8 JSON/],
     ["oversize", 100, /JSON output exceeds/],
@@ -201,11 +211,19 @@ test("enforces audio size limits before starting the subprocess", async (t) => {
   await assert.rejects(() => access(path.join(modelCacheDir, "args.json")));
 });
 
-test("cancels the WhisperX subprocess and removes temporary output", async (t) => {
+test("cancels the WhisperX subprocess and removes temporary output", { skip: SKIP_FAKE_SPAWN }, async (t) => {
   const { queue, modelCacheDir } = await makeQueue(t, { model: "hang" });
   const job = enqueue(queue);
   const completedPromise = waitForFinished(queue, job.id);
-  while (queue.get(job.id).status !== "running" || !queue.children.has(job.id)) await delay(5);
+  // Guard against spinning forever if the job never reaches "running"
+  // (e.g. a platform where the fake executable cannot be spawned).
+  const started = Date.now() + 15000;
+  while (queue.get(job.id).status !== "running" || !queue.children.has(job.id)) {
+    if (Date.now() > started) {
+      throw new Error(`job never started running (status=${queue.get(job.id).status})`);
+    }
+    await delay(5);
+  }
   await waitForFile(path.join(modelCacheDir, "args.json"));
   queue.cancel(job.id);
   const completed = await completedPromise;
@@ -216,7 +234,7 @@ test("cancels the WhisperX subprocess and removes temporary output", async (t) =
   assert.deepEqual(queue.stats().running, 0);
 });
 
-test("times out the WhisperX subprocess and removes temporary output", async (t) => {
+test("times out the WhisperX subprocess and removes temporary output", { skip: SKIP_FAKE_SPAWN }, async (t) => {
   const { queue, modelCacheDir } = await makeQueue(t, { model: "hang" });
   const job = enqueue(queue, { timeoutMs: 1000 });
   const completed = await waitForFinished(queue, job.id);
