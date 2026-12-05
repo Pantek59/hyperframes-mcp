@@ -36,6 +36,7 @@ import { listAssets, addFileLinks, ASSETS_MAX_DEPTH, ASSETS_MAX_ENTRIES } from "
 import { handleFiles, parsePublicPrefixes } from "./files.js";
 import { isAuthorized, authEnabled } from "./auth.js";
 import { readFrame, ReadFrameError } from "./read-frame.js";
+import { pingPatternPng, sha256 } from "./ping-frame.js";
 import { createTtsApiRunner, getTtsApiConfig } from "./tts-api.js";
 import { createWhisperXRunner } from "./whisperx.js";
 import {
@@ -66,6 +67,9 @@ const WHISPERX_TIMEOUT_MS = parseInt(process.env.WHISPERX_TIMEOUT_MS || "1800000
 const WAIT_MAX_MS = parseInt(process.env.HF_WAIT_MAX_MS || "600000", 10);
 // Optional /files/ restriction to <project>/<prefix>/… (default off).
 const FILES_PUBLIC_PREFIXES = parsePublicPrefixes(process.env.HF_FILES_PUBLIC_PREFIX_ONLY);
+// read_project_file content cap (bytes) and audit_composition CLI timeout.
+const READ_MAX_BYTES = parseInt(process.env.HF_READ_MAX_BYTES || "4194304", 10); // 4 MB
+const CHECK_TIMEOUT_MS = parseInt(process.env.HF_CHECK_TIMEOUT_MS || "600000", 10);
 
 // Server version comes from package.json (previously hardcoded "0.1.0").
 const { version: SERVER_VERSION, name: SERVER_NAME } = createRequire(import.meta.url)(
@@ -90,7 +94,7 @@ queue.registerRunner("fish_audio_tts", createFishAudioRunner({ voicesDir: VOICES
 queue.registerRunner("whisperx_transcribe", createWhisperXRunner());
 queue.registerRunner("tts_upload_voice", createTtsUploadVoiceRunner({ voicesDir: VOICES_DIR }));
 
-// ── CLI runner ───────────────────────────────────────────────────────────────
+// ── CLI runner ───────────────────────────────────────────────────────────
 function runHF(args, timeoutMs = 600000) {
   return new Promise((resolve) => {
     execFile(
@@ -146,7 +150,10 @@ const rel = (abs) => path.relative(WORKSPACE, abs) || ".";
 // ── Job helpers ──────────────────────────────────────────────────────────
 function jobFiles(job) {
   if (!job.outputDir || !job.outputs || job.outputs.length === 0) return [];
-  const relDir = path.relative(WORKSPACE, job.outputDir);
+  // Posix-style relative paths — withPublicUrls()' regexes (and the /files/
+  // route) are separator-sensitive (`p\nsnapshots` would never match), and the
+  // tests assert forward-slash shapes on every platform.
+  const relDir = path.relative(WORKSPACE, job.outputDir).split(path.sep).join("/");
   return job.outputs.map((f) => `/files/${relDir}/${f}`);
 }
 
@@ -180,6 +187,8 @@ function jobDetail(job) {
     warnings: job.warnings || [],
     // renders/ entries carry a public download `url` when PUBLIC_BASE_URL is set
     files: withPublicUrls(jobFiles(job)),
+    // hashOutputs jobs (snapshot_frames include_sha256=true): size + sha256 per file
+    output_meta: job.outputMeta?.length ? job.outputMeta : undefined,
   };
   const tail = (job.tail || []).slice(-40).join("\n");
   return `${JSON.stringify(out, null, 2)}${
@@ -187,7 +196,7 @@ function jobDetail(job) {
   }`;
 }
 
-// ── MCP server (one instance per session / per HTTP request) ─────────────────
+// ── MCP server (one instance per session / per HTTP request) ─────────────
 function buildServer() {
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
 
@@ -277,6 +286,55 @@ function buildServer() {
   );
 
   server.registerTool(
+    "audit_composition",
+    {
+      description:
+        "Verificación de calidad objetiva (CLI `hyperframes check`): linter + ejecución runtime + layout " +
+        "(solapamientos y edge-clipping con rects en px) + motion blur + contraste WCAG AA, muestreadas en " +
+        "una o varias sesiones de browser dentro de una pasada. Devuelve el envelope JSON del CLI: ok, " +
+        "findings por sección (lint/runtime/layout/motion/contrast) y timestamps de muestra — determinista, " +
+        "sin riesgo de fabricación. PRIMERA pasada de QA tras editar (geometría exacta); snapshot_frames + " +
+        "read_frame quedan para estética pura. Exit code del CLI refleja hallazgos; el `ok` del JSON manda." +
+        " (upstream CLI v0.10.10).",
+      inputSchema: {
+        project: z.string().describe("Nombre del proyecto"),
+        at: z
+          .string()
+          .optional()
+          .describe("Timestamps en segundos, ej '3.0,10.5' (def: 9 muestras equiespaciadas)"),
+        samples: z.number().int().optional().describe("Nº de muestras equiespaciadas (def 9)"),
+        at_transitions: z
+          .boolean()
+          .optional()
+          .describe("También muestrear en cada límite de tween (coge solapes transitorios en seams)"),
+        max_issues: z.number().int().optional().describe("Máx de issues devueltos (def 80)"),
+        tolerance: z.number().optional().describe("Overflow en px tolerado antes de reportar (def 2)"),
+        strict: z.boolean().optional().describe("Salir con error también por warnings"),
+        snapshots: z
+          .boolean()
+          .optional()
+          .describe("Guardar los PNG del pase de contraste bajo snapshots/ (luego legibles con read_frame)"),
+        timeout_ms: z.number().optional().describe("Timeout en ms (def HF_CHECK_TIMEOUT_MS=600000)"),
+      },
+    },
+    async ({ project, at, samples, at_transitions, max_issues, tolerance, strict, snapshots, timeout_ms }) => {
+      const dir = await resolveProject(project);
+      const args = ["check", dir, "--json"];
+      if (at) args.push("--at", at);
+      if (samples) args.push("--samples", String(samples));
+      if (at_transitions) args.push("--at-transitions");
+      if (max_issues) args.push("--max-issues", String(max_issues));
+      if (tolerance != null) args.push("--tolerance", String(tolerance));
+      if (strict) args.push("--strict");
+      if (snapshots) args.push("--snapshots");
+      const r = await runHF(args, timeout_ms || CHECK_TIMEOUT_MS);
+      // Exit code != 0 encodes failures; the JSON envelope (ok/findings) is
+      // the source of truth, so like lint_project return output as-is.
+      return ok(combined(r));
+    }
+  );
+
+  server.registerTool(
     "render_video",
     {
       description:
@@ -339,16 +397,22 @@ function buildServer() {
     {
       description:
         "Captura frames PNG de una composición para control visual de calidad. " +
-        "Por defecto ENCOLA y devuelve un job_id (get_job / wait_job).",
+        "Por defecto ENCOLA y devuelve un job_id (get_job / wait_job). include_sha256=true añade " +
+        "output_meta[] (size + sha256 por PNG) al resultado del job: fingerprints de determinismo " +
+        "sin descargar nada.",
       inputSchema: {
         project: z.string().describe("Nombre del proyecto"),
         frames: z.string().optional().describe("Nº de frames equiespaciados (def 5)"),
         at: z.string().optional().describe("Timestamps en segundos, ej '3.0,10.5,18.0'"),
+        include_sha256: z
+          .boolean()
+          .optional()
+          .describe("Añadir size + sha256 por PNG al job (def false)"),
         wait: z.boolean().optional().describe("true = bloquear hasta terminar. Def false = encolar."),
         timeout_ms: z.number().optional().describe("Timeout en ms (def 900000)"),
       },
     },
-    async ({ project, frames, at, wait, timeout_ms }) => {
+    async ({ project, frames, at, include_sha256, wait, timeout_ms }) => {
       const dir = await resolveProject(project);
       const args = ["snapshot", dir];
       if (frames) args.push("--frames", frames);
@@ -364,6 +428,7 @@ function buildServer() {
         cwd: dir,
         timeoutMs: timeout_ms || 900000,
         outputDir: path.join(dir, "snapshots"),
+        hashOutputs: include_sha256 === true,
       });
       if (!wait) return ok(jobSummary(job, "Encolado. Consulta con get_job / wait_job."));
       const done = await queue.waitFor(job.id, Math.min(timeout_ms || WAIT_MAX_MS, WAIT_MAX_MS));
@@ -402,9 +467,15 @@ function buildServer() {
           .max(95)
           .optional()
           .describe("JPEG quality for the re-encoded output. Def 80."),
+        format: z
+          .enum(["jpeg", "png"])
+          .optional()
+          .describe(
+            "Output encoding: jpeg (default, smallest) or png — lossless with alpha preserved, ideal for pixel-accurate measurements (bar tops vs gridlines, overlap edges)"
+          ),
       },
     },
-    async ({ project, path: relPath, max_width, quality }) => {
+    async ({ project, path: relPath, max_width, quality, format }) => {
       try {
         const result = await readFrame({
           workspace: WORKSPACE,
@@ -412,6 +483,7 @@ function buildServer() {
           relPath,
           maxWidth: max_width,
           quality,
+          format,
         });
         console.error(`read_frame project=${project} path=${relPath} ok`);
         return result;
@@ -426,6 +498,34 @@ function buildServer() {
         console.error(`read_frame project=${project} path=${relPath} error: ${message}`);
         return fail(message);
       }
+    }
+  );
+
+  server.registerTool(
+    "ping_frame",
+    {
+      description:
+        "Diagnóstico: devuelve un PNG determinista de 64×64 (tablero #ff7a59/#14181f, sha256 fijo en los " +
+        "metadatos) como bloque MCP de imagen estándar, seguido de un text block con los metadatos. " +
+        "SPIKE: si tu host MUESTRA la imagen, el passthrough de bloques MCP image funciona y read_frame " +
+        "sirá píxeles reales; si no la muestra, la entrega visual depende del host. Una llamada, cero riesgo.",
+      inputSchema: {},
+    },
+    async () => {
+      const png = pingPatternPng();
+      return {
+        content: [
+          {
+            type: "image",
+            mimeType: "image/png",
+            data: png.toString("base64"),
+          },
+          {
+            type: "text",
+            text: `ping_frame: 64×64 PNG · ${png.length} B · sha256 ${sha256(png)} · si no ves la imagen arriba, tu host no pasa bloques MCP image al modelo`,
+          },
+        ],
+      };
     }
   );
 
@@ -850,7 +950,8 @@ function buildServer() {
     "list_jobs",
     {
       description: "Lista los jobs recientes (más nuevos primero) y el estado de la cola.",
-      inputSchema: { limit: z.number().optional().describe("Máximo de jobs (def 20)") },
+      inputSchema: { limit: z.number().optional().describe("Máximo de jobs (def 20)"),
+      },
     },
     async ({ limit }) => {
       const jobs = queue.list(limit || 20).map((j) => ({
@@ -903,6 +1004,62 @@ function buildServer() {
   );
 
   server.registerTool(
+    "read_project_file",
+    {
+      description:
+        "Lee un archivo dentro de un proyecto del workspace (solo lectura; par de write_project_file): " +
+        "texto UTF-8 o base64 para binarios. Devuelve JSON { project, path, size, sha256, encoding, content } — " +
+        "el sha256 permite fingerprints de determinismo de fuentes/snapshots pequeños sin descargar nada vía " +
+        "/files/. Límite HF_READ_MAX_BYTES (def 4194304).",
+      inputSchema: {
+        project: z.string().describe("Nombre del proyecto"),
+        path: z.string().describe("Ruta relativa dentro del proyecto, ej 'index.html' o 'snapshots/frame.png'"),
+        encoding: z.enum(["utf8", "base64"]).optional().describe("Def utf8"),
+      },
+    },
+    async ({ project, path: relPath, encoding }) => {
+      const dir = path.resolve(WORKSPACE, String(project));
+      if (dir !== WORKSPACE && !dir.startsWith(WORKSPACE + path.sep)) {
+        return fail(`proyecto fuera del workspace: ${project}`);
+      }
+      const dirReal = await fs.realpath(dir).catch(() => null);
+      if (!dirReal) return fail(`proyecto no encontrado: ${project}`);
+      const target = path.resolve(dirReal, String(relPath));
+      if (target !== dirReal && !target.startsWith(dirReal + path.sep)) {
+        return fail(`ruta fuera del proyecto: ${relPath}`);
+      }
+      try {
+        const targetReal = await fs.realpath(target);
+        const stat = await fs.stat(targetReal);
+        if (!stat.isFile()) return fail("no es un archivo regular");
+        if (stat.size > READ_MAX_BYTES) {
+          return fail(
+            `archivo de ${stat.size} bytes supera el límite de lectura (${READ_MAX_BYTES}); ` +
+              "para binarios usa /files/ con Bearer o read_frame (imágenes de proyecto)"
+          );
+        }
+        const bytes = await fs.readFile(targetReal);
+        return ok(
+          JSON.stringify(
+            {
+              project: rel(dir),
+              path: relPath,
+              size: bytes.length,
+              sha256: sha256(bytes),
+              encoding: encoding === "base64" ? "base64" : "utf8",
+              content: encoding === "base64" ? bytes.toString("base64") : bytes.toString("utf8"),
+            },
+            null,
+            2
+          )
+        );
+      } catch (e) {
+        return fail(`no se pudo leer ${relPath}: ${e.code === "ENOENT" ? "no existe" : e.message}`);
+      }
+    }
+  );
+
+  server.registerTool(
     "wait_job",
     {
       description: "Bloquea hasta que el job termine (o se agote el timeout). Útil para agentes sin polling.",
@@ -934,7 +1091,7 @@ function buildServer() {
   return server;
 }
 
-// ── HTTP transport (hosted) ──────────────────────────────────────────────
+// ── HTTP transport (hosted) ──────────────────────────────────────────────────
 function readBody(req, limit = 10 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0;
@@ -998,9 +1155,11 @@ async function startHttp() {
               "list_compositions",
               "list_assets",
               "lint_project",
+              "audit_composition",
               "render_video",
               "snapshot_frames",
               "read_frame",
+              "ping_frame",
               "tts_generate",
               "tts_upload_voice",
               "list_voices",
@@ -1012,6 +1171,7 @@ async function startHttp() {
               "whisperx_transcribe",
               "create_project",
               "write_project_file",
+              "read_project_file",
               "get_job",
               "list_jobs",
               "wait_job",
