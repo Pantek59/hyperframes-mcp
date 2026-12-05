@@ -15,8 +15,10 @@
  *   even when the symlink target exists.
  * - Content type is decided by magic bytes, never by the extension alone;
  *   GIF/BMP/TIFF/audio and any extension/magic mismatch are rejected.
- * - Source files are capped at 32 MB; output is a single re-encoded JPEG
- *   (alpha flattened onto white) so PNG snapshots never bloat the context.
+ * - Source files are capped at 32 MB; output is a single image block, JPEG
+ *   (default, alpha flattened onto white) or PNG (`format: "png"` — lossless
+ *   for pixel-accurate measurement reads; alpha preserved; pass-through when
+ *   the source is already ≤ max_width and ≤ 1 MB).
  *
  * Domain errors are reported as messages (the tool handler turns them into an
  * `isError` result) — they never include absolute paths or stack traces.
@@ -35,9 +37,12 @@ export const ALLOWED_ROOTS = ["snapshots", "renders", "assets"];
 export const MAX_SOURCE_BYTES = 32 * 1024 * 1024;
 export const MAX_PATH_LENGTH = 512;
 export const PASS_THROUGH_MAX_BYTES = 250 * 1024; // original JPEG bytes may pass through untouched
+export const PNG_PASS_THROUGH_MAX_BYTES = 1024 * 1024; // original PNG bytes pass through (lossless reads)
 export const CACHE_DIRNAME = "read-frame-cache";
 export const CACHE_LIMIT_BYTES = 200 * 1024 * 1024;
 export const CACHE_JPEG_EXT = ".jpg";
+export const CACHE_PNG_EXT = ".png";
+export const READ_FRAME_FORMATS = new Set(["jpeg", "png"]);
 
 const PROJECT_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -75,7 +80,13 @@ function decodeFailed(cause) {
   return err(`read_frame: image decode failed: ${String(cause?.message || cause)}`);
 }
 
-// ── Path validation (before touching the filesystem) ─────────────────────────
+function invalidFormat(format) {
+  return err(
+    `read_frame: invalid argument format: ${String(format)} (supported: jpeg, png — png for lossless measurement reads)`
+  );
+}
+
+// ── Path validation (before touching the filesystem) ────────────────────────
 export function assertProjectName(project) {
   if (typeof project !== "string" || !PROJECT_PATTERN.test(project)) throw invalidProject();
 }
@@ -130,7 +141,7 @@ export async function assertAllowedRoot(realPath, projectReal) {
   return firstSegment;
 }
 
-// ── Magic-byte sniffing ───────────────────────────────────────────────────────
+// ── Magic-byte sniffing ───────────────────────────────────────────────────
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 function detectKind(header) {
@@ -159,7 +170,7 @@ export async function sniffImageKind(realPath, extname) {
   }
 }
 
-// ── Cache (best-effort, .hyperframes/read-frame-cache/<sha1>.jpg) ────────────
+// ── Cache (best-effort, .hyperframes/read-frame-cache/<sha1><.jpg|.png>) ─────
 export function readFrameCacheEnabled() {
   const v = process.env.READ_FRAME_CACHE;
   if (v === undefined || String(v).trim() === "") return true;
@@ -170,20 +181,20 @@ function cacheDir(projectReal) {
   return path.join(projectReal, ".hyperframes", CACHE_DIRNAME);
 }
 
-function cacheFilePath(projectReal, key) {
-  return path.join(cacheDir(projectReal), `${key}${CACHE_JPEG_EXT}`);
+function cacheFilePath(projectReal, key, ext = CACHE_JPEG_EXT) {
+  return path.join(cacheDir(projectReal), `${key}${ext}`);
 }
 
-export function cacheKeyText({ project, realPath, mtimeMs, maxWidth, quality }) {
-  return `${project}|${realPath}|${mtimeMs}|${maxWidth}|${quality}`;
+export function cacheKeyText({ project, realPath, mtimeMs, maxWidth, quality, format = "jpeg" }) {
+  return `${project}|${realPath}|${mtimeMs}|${maxWidth}|${quality}|${format}`;
 }
 
 function cacheKey(cacheInput) {
   return createHash("sha1").update(cacheKeyText(cacheInput)).digest("hex");
 }
 
-export async function cacheGet(projectReal, key) {
-  const fp = cacheFilePath(projectReal, key);
+export async function cacheGet(projectReal, key, ext = CACHE_JPEG_EXT) {
+  const fp = cacheFilePath(projectReal, key, ext);
   try {
     const st = await fs.lstat(fp);
     if (!st.isFile()) return null; // never read a replaced/symlinked cache entry
@@ -193,8 +204,8 @@ export async function cacheGet(projectReal, key) {
   }
 }
 
-export async function cachePut(projectReal, key, buffer, { workspace } = {}) {
-  const fp = cacheFilePath(projectReal, key);
+export async function cachePut(projectReal, key, buffer, { workspace, ext = CACHE_JPEG_EXT } = {}) {
+  const fp = cacheFilePath(projectReal, key, ext);
   const tmp = `${fp}.${createHash("sha1").update(`${Date.now()}-${buffer.length}`).digest("hex").slice(0, 8)}.tmp`;
   try {
     await fs.mkdir(cacheDir(projectReal), { recursive: true });
@@ -206,6 +217,8 @@ export async function cachePut(projectReal, key, buffer, { workspace } = {}) {
   }
   await pruneCache(workspace || path.dirname(projectReal), fp).catch(() => {});
 }
+
+const CACHE_EXTS = [CACHE_JPEG_EXT, CACHE_PNG_EXT];
 
 /** LRU prune to CACHE_LIMIT_BYTES across every project's cache dir. Keeps the newest entry. */
 export async function pruneCache(workspace, keepPath) {
@@ -229,7 +242,7 @@ export async function pruneCache(workspace, keepPath) {
     for (const f of files) {
       if (!f.isFile()) continue;
       // skip temp files — they die on rename anyway
-      if (!f.name.endsWith(CACHE_JPEG_EXT)) continue;
+      if (!CACHE_EXTS.some((ext) => f.name.endsWith(ext))) continue;
       const fp = path.join(dir, f.name);
       const st = await fs.lstat(fp).catch(() => null);
       if (!st) continue;
@@ -246,17 +259,20 @@ export async function pruneCache(workspace, keepPath) {
   }
 }
 
-// ── Result builders ───────────────────────────────────────────────────────────
+// ── Result builders ───────────────────────────────────────────────────────
+const FORMAT_LABEL = { jpeg: "JPEG", png: "PNG" };
+const FORMAT_MIME = { jpeg: "image/jpeg", png: "image/png" };
+
 function imageResult(outBuf, meta) {
   return {
     content: [
-      { type: "image", mimeType: "image/jpeg", data: outBuf.toString("base64") },
+      { type: "image", mimeType: FORMAT_MIME[meta.format], data: outBuf.toString("base64") },
       {
         type: "text",
         // One compact provenance line. structuredContent is advisory and some
         // multimodal clients drop it entirely (observed in production), so the
         // facts ride along as a single lean text block after the image block.
-        text: `read_frame: ${meta.file} · ${meta.sourceWidth}×${meta.sourceHeight} → ${meta.encodedWidth}×${meta.encodedHeight} JPEG · ${meta.encodedBytes} B · cacheHit=${meta.cacheHit}`,
+        text: `read_frame: ${meta.file} · ${meta.sourceWidth}×${meta.sourceHeight} → ${meta.encodedWidth}×${meta.encodedHeight} ${FORMAT_LABEL[meta.format]} · ${meta.encodedBytes} B · cacheHit=${meta.cacheHit}`,
       },
     ],
     structuredContent: meta,
@@ -264,17 +280,19 @@ function imageResult(outBuf, meta) {
   };
 }
 
-// ── Main entry ─────────────────────────────────────────────────────────────────
+// ── Main entry ─────────────────────────────────────────────────────────────
 export async function readFrame({
   workspace,
   project,
   relPath,
   maxWidth,
   quality,
+  format = "jpeg",
   cache = readFrameCacheEnabled(),
 }) {
   const width = maxWidth ?? 1024;
   const q = quality ?? 80;
+  if (!READ_FRAME_FORMATS.has(format)) throw invalidFormat(format);
   assertProjectName(project);
   validateRelPath(relPath);
 
@@ -303,10 +321,11 @@ export async function readFrame({
   const extname = path.extname(real);
   const kind = await sniffImageKind(real, extname);
 
-  const cacheInput = { project, realPath: real, mtimeMs: st.mtimeMs, maxWidth: width, quality: q };
+  const cacheExt = format === "png" ? CACHE_PNG_EXT : CACHE_JPEG_EXT;
+  const cacheInput = { project, realPath: real, mtimeMs: st.mtimeMs, maxWidth: width, quality: q, format };
   const key = cacheKey(cacheInput);
   if (cache) {
-    const cached = await cacheGet(projectReal, key);
+    const cached = await cacheGet(projectReal, key, cacheExt);
     if (cached) {
       try {
         const cachedMeta = await sharp(cached).metadata();
@@ -314,6 +333,7 @@ export async function readFrame({
           return imageResult(cached, {
             file: relPath,
             project,
+            format,
             sourceWidth: cachedMeta.width,
             sourceHeight: cachedMeta.height,
             sourceBytes: st.size,
@@ -338,17 +358,29 @@ export async function readFrame({
   }
   if (!meta.width || !meta.height) throw decodeFailed(new Error("no image dimensions"));
 
+  // Same-format bytes within the width/size caps pass through untouched:
+  // lossless reads (no recompression roundtrip, no generation of artifacts).
+  const passthroughLimit = format === "png" ? PNG_PASS_THROUGH_MAX_BYTES : PASS_THROUGH_MAX_BYTES;
   let outBuf;
-  if (kind === "jpeg" && meta.width <= width && st.size <= PASS_THROUGH_MAX_BYTES) {
-    // Small-enough JPEG: return the original bytes unchanged (no recompression).
+  if (kind === format && meta.width <= width && st.size <= passthroughLimit) {
+    // Small-enough same-format source: return the original bytes unchanged.
     outBuf = inBuf;
   } else {
     try {
-      outBuf = await sharp(inBuf)
-        .flatten({ background: "#ffffff" }) // snapshot PNGs may carry alpha; JPEG has none
-        .resize({ width: meta.width > width ? width : meta.width, withoutEnlargement: true })
-        .jpeg({ quality: q, mozjpeg: true }) // re-encode also strips EXIF/metadata
-        .toBuffer();
+      const encoder =
+        format === "png"
+          ? // PNG for lossless measurement reads: no alpha flattening (PNG
+            // carries alpha natively), fixed compression level for stable
+            // byte-for-byte re-encodes.
+            (pipe) => pipe.png({ compressionLevel: 9 })
+          : // JPEG strips alpha (flatten onto white) and any EXIF/metadata.
+            (pipe) => pipe.flatten({ background: "#ffffff" }).jpeg({ quality: q, mozjpeg: true });
+      outBuf = await encoder(
+        sharp(inBuf).resize({
+          width: meta.width > width ? width : meta.width,
+          withoutEnlargement: true,
+        })
+      ).toBuffer();
     } catch (e) {
       throw decodeFailed(e);
     }
@@ -358,11 +390,12 @@ export async function readFrame({
     .metadata()
     .catch(() => ({ width: Math.min(width, meta.width), height: Math.round((Math.min(width, meta.width) * meta.height) / meta.width) }));
 
-  if (cache) await cachePut(projectReal, key, outBuf, { workspace });
+  if (cache) await cachePut(projectReal, key, outBuf, { workspace, ext: cacheExt });
 
   return imageResult(outBuf, {
     file: relPath,
     project,
+    format,
     sourceWidth: meta.width,
     sourceHeight: meta.height,
     sourceBytes: st.size,
